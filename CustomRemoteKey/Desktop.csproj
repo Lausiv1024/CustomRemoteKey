@@ -69,6 +69,7 @@
     <Compile Include="DeviceProperty.cs" />
     <Compile Include="Event\Args\DeviceAddedEventArgs.cs" />
     <Compile Include="Native\KeyboardHook.cs" />
+    <Compile Include="Networking\BLEClient.cs" />
     <Compile Include="Networking\OPCodes.cs" />
     <Compile Include="Networking\Server2StSocket.cs" />
     <Compile Include="Networking\WiFiDirectManager.cs" />
@@ -134,6 +135,9 @@
     </PackageReference>
     <PackageReference Include="QRCoder">
       <Version>1.4.3</Version>
+    </PackageReference>
+    <PackageReference Include="InTheHand.BluetoothLE">
+      <Version>4.0.37</Version>
     </PackageReference>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
