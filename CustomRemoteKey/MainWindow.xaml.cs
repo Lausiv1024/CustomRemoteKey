@@ -1,4 +1,5 @@
 ﻿using CustomRemoteKey.Behaviours;
+using CustomRemoteKey.Ble;
 using CustomRemoteKey.Native;
 using System;
 using System.Collections.Generic;
@@ -14,6 +15,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Navigation;
+using System.Windows.Threading;
 using System.Windows.Shapes;
 
 namespace CustomRemoteKey
@@ -25,9 +27,20 @@ namespace CustomRemoteKey
     {
         public static MainWindow Instance { get; private set; }
 
-        private const int ButtonCountX = 4;
-        private const int ButtonCountY = 5;
+        private const int ButtonCountX = DeviceProperty.DefaultCols;
+        private const int ButtonCountY = DeviceProperty.DefaultRows;
         Style ButtonDefault;
+
+        readonly BlePeripheral ble = new BlePeripheral();
+
+        /// <summary>
+        /// press だけ届いて release が落ちるとキーが押しっぱなしになる。
+        /// Control は WriteWithoutResponse (ACK なし) なので実際に起こりうる。
+        /// </summary>
+        static readonly TimeSpan StuckKeyTimeout = TimeSpan.FromSeconds(2);
+        readonly Dictionary<(int Profile, int ButtonId), DateTime> pressedButtons =
+            new Dictionary<(int, int), DateTime>();
+        DispatcherTimer stuckKeyWatchdog;
 
         int currentProfileMode = 0;
         int selectedButtonX = -1, selectedButtonY = -1;
@@ -50,7 +63,6 @@ namespace CustomRemoteKey
 #if DEBUG
             this.Show();
 #endif
-            //TODO Phase 3: ここで BLE の GATT サーバ (Peripheral) を起動する
 
             for (int i = 0; i < ButtonCountX; i++)
                 Buttons.ColumnDefinitions.Add(new ColumnDefinition());
@@ -141,6 +153,8 @@ namespace CustomRemoteKey
                 IsInHotKeySetting = false;
             };
             hook.Hook();
+
+            StartBle();
         }
 
         private void Hook_KeyDownEvent(object sender, KeyboardHook.KeyEventArg e)
@@ -217,6 +231,9 @@ namespace CustomRemoteKey
 
         private void Close_Click(object sender, RoutedEventArgs e)
         {
+            stuckKeyWatchdog?.Stop();
+            ReleaseAllPressed();
+            ble.Stop();
             hook.Unhook();
             Application.Current.Shutdown();
         }
@@ -272,23 +289,112 @@ namespace CustomRemoteKey
             Show();
         }
 
-        //TODO Phase 3: BLE の Control Characteristic 受信から呼ぶ。
-        //              現状ボタン番号を受け取らず常に 0 番目を発火している。
-        public void HandleButtonPressed()
+        private async void StartBle()
         {
-            var firstBehaviour = devices[currentDevice].Behaviours[currentProfileMode, 0];
-            if (firstBehaviour != null && firstBehaviour is InputHotKey)
+            ble.Log += (s, message) => Console.WriteLine("[BLE] {0}", message);
+            ble.ButtonEvent += (s, e) =>
+                Dispatcher.Invoke(() => HandleButton(e.Profile, e.ButtonId, e.Pressed));
+            ble.ProfileChangeRequested += (s, profile) =>
+                Dispatcher.Invoke(() => HandleProfileChange(profile));
+
+            stuckKeyWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            stuckKeyWatchdog.Tick += StuckKeyWatchdog_Tick;
+            stuckKeyWatchdog.Start();
+
+            await ble.StartAsync(BuildInfoPayload());
+        }
+
+        /// <summary>
+        /// Info characteristic が返す値。
+        ///   [0]     プロトコルバージョン
+        ///   [1]     プロファイル数
+        ///   [2..]   プロファイルごとに (cols, rows)
+        ///   [残り]  PC 名 (UTF-8)
+        /// </summary>
+        private static byte[] BuildInfoPayload()
+        {
+            var payload = new List<byte>
             {
-                firstBehaviour.OnButtonPressed();
+                CrkProtocol.ProtocolVersion,
+                DeviceProperty.ProfileCount,
+            };
+            for (int i = 0; i < DeviceProperty.ProfileCount; i++)
+            {
+                //TODO Phase 6: プロファイルごとの実際のグリッドサイズを返す
+                payload.Add(DeviceProperty.DefaultCols);
+                payload.Add(DeviceProperty.DefaultRows);
+            }
+            payload.AddRange(Encoding.UTF8.GetBytes(Environment.MachineName));
+            return payload.ToArray();
+        }
+
+        /// <summary>スマホから届いたボタンイベントを Behaviour に流す。UI スレッドで呼ぶこと。</summary>
+        private void HandleButton(int profile, int buttonId, bool pressed)
+        {
+            if (currentDevice < 0 || currentDevice >= devices.Count) return;
+            if (profile < 0 || profile >= DeviceProperty.ProfileCount) return;
+            if (buttonId < 0 || buttonId >= DeviceProperty.ButtonsPerProfile) return;
+
+            var key = (profile, buttonId);
+            if (pressed)
+                pressedButtons[key] = DateTime.UtcNow;
+            else
+                pressedButtons.Remove(key);
+
+            var behaviour = devices[currentDevice].Behaviours[profile, buttonId];
+            if (behaviour == null)
+            {
+                Console.WriteLine("Button {0}/{1}: Behaviour 未設定", profile, buttonId);
+                return;
+            }
+
+            if (pressed)
+                behaviour.OnButtonPressed();
+            else
+                behaviour.OnButtonReleased();
+        }
+
+        private void HandleProfileChange(int profile)
+        {
+            if (profile < 0 || profile >= DeviceProperty.ProfileCount) return;
+
+            // press 中に切り替わると release が別プロファイルに飛んでしまうので、
+            // 先に押しっぱなしを解除しておく。
+            ReleaseAllPressed();
+
+            currentProfileMode = profile;
+            LoadProfile();
+        }
+
+        private void StuckKeyWatchdog_Tick(object sender, EventArgs e)
+        {
+            if (pressedButtons.Count == 0) return;
+
+            var now = DateTime.UtcNow;
+            var stuck = pressedButtons
+                .Where(entry => now - entry.Value > StuckKeyTimeout)
+                .Select(entry => entry.Key)
+                .ToList();
+
+            foreach (var key in stuck)
+            {
+                Console.WriteLine("Watchdog: {0}/{1} の release が届かないため強制解除", key.Profile, key.ButtonId);
+                pressedButtons.Remove(key);
+                ReleaseBehaviour(key.Profile, key.ButtonId);
             }
         }
-        public void HandleButtonReleased()
+
+        private void ReleaseAllPressed()
         {
-            var firstBehaviour = devices[currentDevice].Behaviours[currentProfileMode, 0];
-            if (firstBehaviour != null && firstBehaviour is InputHotKey)
-            {
-                firstBehaviour.OnButtonReleased();
-            }
+            foreach (var key in pressedButtons.Keys.ToList())
+                ReleaseBehaviour(key.Profile, key.ButtonId);
+            pressedButtons.Clear();
+        }
+
+        private void ReleaseBehaviour(int profile, int buttonId)
+        {
+            if (currentDevice < 0 || currentDevice >= devices.Count) return;
+            devices[currentDevice].Behaviours[profile, buttonId]?.OnButtonReleased();
         }
     }
 }

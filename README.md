@@ -37,7 +37,7 @@ dotnet build Phone/Phone.csproj -t:InstallAndroidDependencies -f net10.0-android
 
 ## 現在の状況
 
-Goal.md の **Phase 2 (2a / 2b) まで完了**。
+Goal.md の **Phase 3 まで完了**。
 
 - Phase 0: TCP ソケット通信、Wi-Fi Direct、旧 BLE 実装（GATT ロールが逆向き）を削除。
   Shift-JIS 保存だったソースを UTF-8 に変換
@@ -50,8 +50,14 @@ Goal.md の **Phase 2 (2a / 2b) まで完了**。
   実機確認済み。GATT ロールの向きが確定した
 - Phase 2b: `Phone/Ble/` にスマホ側 (Central) を実装。Pixel 7a で end-to-end 確認済み。
   ボタン押下が PC に届き、PC からの通知がスマホに届く
+- Phase 3: GATT サーバを `CustomRemoteKey/Ble/` として本体に統合。
+  スマホのボタンが profile/buttonId 付きで本体に届き、対応する Behaviour が発火する
 
-スマホのボタンを押すと PC の GATT サーバまでイベントが届くところまで動く。
-ただし **PC 側は疎通スパイク (`spike/BleServerSpike/`) が受けているだけで、
-本体 (WPF) はまだ BLE を実装しておらず、実際のキー入力は行われない。**
-本体への統合は Phase 3。コード中の `TODO Phase N:` が該当箇所。
+**スマホのボタンを押すと PC 側でホットキーが実行される**ところまで動く。
+ボタンへの割り当ては PC の UI から行う (ボタンを選択 → モードで「ホットキー」→ キーを設定)。
+
+ただし以下はまだ無い。コード中の `TODO Phase N:` が該当箇所。
+
+- 設定の永続化 (再起動で消える) — Phase 4
+- ペアリング・認証・暗号化 (誰でも接続できる) — Phase 5
+- ボタン名やグリッドサイズのスマホへの同期 — Phase 6

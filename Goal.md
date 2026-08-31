@@ -278,10 +278,11 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
   Plugin.BLE を Central として `Phone/Ble/` に実装。Pixel 7a (Android 17) で end-to-end 確認済み。
   ボタン押下が `WriteWithoutResponse` で PC に届き、State の Notify がスマホに届く。
   MTU は 517 が取れた。送信のレイテンシ実測は 8〜31ms で目標 (50ms) 内。
-- **Phase 3 — 本体への統合**
-  スパイクの成果を本体に入れる。Controlプロトコル、押しっぱなし防止ウォッチドッグ。
-  この段階からグリッドサイズはInfo/Stateで受け渡し、スマホ側はボタン数を決め打ちしない。
-  **この時点で「スマホのボタンを押すとPCでホットキーが動く」が成立する。**
+- **Phase 3 — 本体への統合** ✅ 完了
+  スパイクの GATT サーバを `CustomRemoteKey/Ble/` に移植し、MainWindow に統合した。
+  Control の profile/buttonId で Behaviour を引いて発火する。
+  押しっぱなし防止ウォッチドッグ (2秒) も実装・実機確認済み。
+  Info はプロファイル数とグリッドサイズを返し、スマホ側は決め打ちしない。
 - **Phase 4 — Behaviour分離 + 設定の永続化**
   データ/UI分離、`Registry` の正常化、config.jsonの読み書き。
 - **Phase 5 — アプリ層のペアリングと暗号通信**
