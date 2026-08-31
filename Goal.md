@@ -54,7 +54,10 @@ Service / Characteristic のUUIDは新規に採番する（既存コードの `1
 | State | `efb7067d-ae62-4585-a95d-4df358b5510a` | Notify | Peripheral → Central |
 | Info | `49f804bc-a591-4948-b0c5-803fa120a807` | Read | Peripheral → Central |
 
-- アドバタイズは Service UUID + ローカル名 `CustomRemoteKey` のみ（Windowsのアドバタイズ枠は小さい）
+- **アドバタイズは Service UUID のみ**。ローカル名は載せない (Phase 2a で確認)。
+  `GattServiceProvider` では任意のローカル名を指定できず、載るのは Windows の
+  Bluetooth デバイス名だけ。しかもそれを載せると 31 バイトのアドバタイズ枠を超えて
+  アドバタイズが `Aborted` になる。**スマホ側は Service UUID でフィルタして探す**
 - `Info` はプロトコルバージョン・PC名・**各プロファイルのグリッドサイズ (cols, rows) × 6面** を返す。
   スマホは接続直後にこれを読んで画面を組み立てる。将来の互換性判定にも使う。
 - **全CharacteristicのProtection Levelは `Plain`**。OSのペアリングは要求せず、
@@ -226,6 +229,11 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 - **レイテンシ**: connection intervalに律速される。Androidは接続優先度をHighにして7.5〜15msを狙う。
   **目標: ボタン押下からPCのキー入力まで end-to-end 50ms以下。**
 - **Windows側**: アプリが起動している間しかアドバタイズできない（常駐前提なので問題なし）。
+- **アドバタイズ枠の奪い合い (Phase 2a で判明)**: Google クイック共有 (`nearby_share`) や
+  スマートフォン連携 (`PhoneExperienceHost` / `CrossDevice*`) が常時 BLE アドバタイズを
+  張っていると、アダプタの枠が埋まって `ResourceInUse` → `Aborted` になる。
+  **実運用でも起こりうる問題**なので、アドバタイズ失敗をユーザーに伝えて
+  対処を促す導線が要る。要検討。
 - **OSペアリングは要求しない**ため、Windows/Android/iOSのいずれでもペアリングダイアログは出ない。
   代わりにアプリ層のセッションが確立するまでControlを受け付けない設計で担保する。
 - **iOS側**: バックグラウンドでのCentral動作に制限あり。画面表示中の利用を前提とする。
@@ -245,11 +253,17 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
   UIは書き換えずフレームワークだけ載せ替えた。ModernWpfUI / Hardcodet.NotifyIcon.Wpf は維持。
   あわせてスマホ側も net9.0 から net10.0 へ更新し、対象外の maccatalyst / tizen /
   windows ヘッドを削除した。
-- **Phase 2 — BLE疎通スパイク（最重要マイルストーン）**
+- **Phase 2a — BLE疎通スパイク: PC側（最重要マイルストーン）** 実装済み / 実機確認待ち
   捨てて良い最小構成（PC: コンソールアプリ / スマホ: ボタン1個の画面）で
   **PC=GATTサーバ / スマホ=Central** を通す。認証なし・平文・ボタン1種だけ。
   ここで `GattServiceProvider` が期待どおり動くかを先に確かめる。ダメなら方針を見直す。
   Protection Levelは `Plain` で、OSペアリングは要求しない（以前つまずいた箇所を踏まない）。
+  `spike/BleServerSpike/` に実装済み。`IsPeripheralRoleSupported` は True で、
+  サービスと4つのcharacteristicの作成まで成功。電波が出ているかは nRF Connect で確認する
+  （手順は `spike/BleServerSpike/README.md`）。
+- **Phase 2b — BLE疎通スパイク: スマホ側**
+  Plugin.BLE を Central として最小実装し、Pixel 7a にデプロイして end-to-end を通す。
+  Android 12+ の `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT` 権限もここで入れる。
 - **Phase 3 — 本体への統合**
   スパイクの成果を本体に入れる。Controlプロトコル、押しっぱなし防止ウォッチドッグ。
   この段階からグリッドサイズはInfo/Stateで受け渡し、スマホ側はボタン数を決め打ちしない。
