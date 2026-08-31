@@ -5,8 +5,12 @@
         public App()
         {
             InitializeComponent();
+        }
 
-            MainPage = new NavigationPage(new MainPage());
+        // .NET 10 では Application.MainPage が非推奨のため CreateWindow で組み立てる
+        protected override Window CreateWindow(IActivationState activationState)
+        {
+            return new Window(new NavigationPage(new MainPage()));
         }
     }
 }

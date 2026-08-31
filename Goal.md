@@ -24,7 +24,7 @@ PCのマルチプラットフォーム対応そのものは現時点のゴール
 
 ## アーキテクチャ
 ### 決定事項
-- Android / iOS : .NET MAUI
+- Android / iOS : .NET MAUI (.NET 10)
 - PC : **.NET 10 + WPF** に移行 → その後 **Avalonia** へ（段階移行。フェーズ参照）
 - 通信は **BLEのみ**。TCP・Wi-Fi Directは使用しない（既存実装は削除する）
 - 互いを認証。鍵交換を行い暗号通信を行う
@@ -243,6 +243,8 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
   csprojをSDK形式に。TFMは `net10.0-windows10.0.22621.0`（WinRTのGATTサーバAPIに到達するため）。
   `Microsoft.Windows.SDK.Contracts` は不要になったので削除。
   UIは書き換えずフレームワークだけ載せ替えた。ModernWpfUI / Hardcodet.NotifyIcon.Wpf は維持。
+  あわせてスマホ側も net9.0 から net10.0 へ更新し、対象外の maccatalyst / tizen /
+  windows ヘッドを削除した。
 - **Phase 2 — BLE疎通スパイク（最重要マイルストーン）**
   捨てて良い最小構成（PC: コンソールアプリ / スマホ: ボタン1個の画面）で
   **PC=GATTサーバ / スマホ=Central** を通す。認証なし・平文・ボタン1種だけ。

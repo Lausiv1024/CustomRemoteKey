@@ -20,7 +20,7 @@ public partial class SettingPage : ContentPage
                 await a.Show();
                 return;
             }
-            await DisplayAlert("PCの追加", "QRの読み取りでカメラを使用します．\nこの後のダイアログでカメラの使用を許可してください．", "OK");
+            await DisplayAlertAsync("PCの追加", "QRの読み取りでカメラを使用します．\nこの後のダイアログでカメラの使用を許可してください．", "OK");
             PermissionStatus status = await Permissions.RequestAsync<Permissions.Camera>();
 
             if (status != PermissionStatus.Granted)

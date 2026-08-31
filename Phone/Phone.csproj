@@ -1,15 +1,19 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
-		<TargetFrameworks>net9.0-maccatalyst;net9.0-ios;net9.0-android</TargetFrameworks>
-		<TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">$(TargetFrameworks);net9.0-windows10.0.19041.0</TargetFrameworks>
-		<!-- Uncomment to also build the tizen app. You will need to install tizen by following this: https://github.com/Samsung/Tizen.NET -->
-		<!-- <TargetFrameworks>$(TargetFrameworks);net6.0-tizen</TargetFrameworks> -->
+		<!-- 対応プラットフォームは Android / iOS (Goal.md 参照)。
+		     windows ヘッドは maui-windows ワークロード(10.0.20)と NuGet 版 MAUI(10.0.100)の
+		     リソースが衝突して PRI 生成に失敗するため外している。対象外なので支障はない。 -->
+		<TargetFrameworks>net10.0-ios;net10.0-android</TargetFrameworks>
 		<OutputType>Exe</OutputType>
 		<RootNamespace>Phone</RootNamespace>
 		<UseMaui>true</UseMaui>
 		<SingleProject>true</SingleProject>
 		<ImplicitUsings>enable</ImplicitUsings>
+
+		<!-- ワークロード同梱版 (10.0.20) だと CommunityToolkit.Maui が要求する
+		     Microsoft.Maui.Controls >= 10.0.90 を満たせないため、NuGet 版を明示する。 -->
+		<MauiVersion>10.0.100</MauiVersion>
 
 		<!-- Display name -->
 		<ApplicationTitle>CustomRemoteKey</ApplicationTitle>
@@ -22,12 +26,8 @@
 		<ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
 		<ApplicationVersion>1</ApplicationVersion>
 
-		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">14.2</SupportedOSPlatformVersion>
-		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'maccatalyst'">14.0</SupportedOSPlatformVersion>
+		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">15.0</SupportedOSPlatformVersion>
 		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">26.0</SupportedOSPlatformVersion>
-		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</SupportedOSPlatformVersion>
-		<TargetPlatformMinVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</TargetPlatformMinVersion>
-		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'tizen'">6.5</SupportedOSPlatformVersion>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -60,43 +60,11 @@
 	</ItemGroup>
 
 	<ItemGroup>
-	  <Folder Include="Networking\" />
-	</ItemGroup>
-
-	<ItemGroup Condition="'$(TargetFramework)' == 'net9.0-ios'">
-	  <PackageReference Include="Camera.MAUI">
-	    <Version>1.4.4</Version>
-	  </PackageReference>
-	  <PackageReference Include="CommunityToolkit.Maui">
-	    <Version>5.2.0</Version>
-	  </PackageReference>
-	  <PackageReference Include="Plugin.BLE">
-	    <Version>3.1.0</Version>
-	  </PackageReference>
-	</ItemGroup>
-
-	<ItemGroup Condition="'$(TargetFramework)' == 'net9.0-android'">
-	  <PackageReference Include="Camera.MAUI">
-	    <Version>1.4.4</Version>
-	  </PackageReference>
-	  <PackageReference Include="CommunityToolkit.Maui">
-	    <Version>5.2.0</Version>
-	  </PackageReference>
-	  <PackageReference Include="Plugin.BLE">
-	    <Version>3.1.0</Version>
-	  </PackageReference>
-	</ItemGroup>
-
-	<ItemGroup Condition="'$(TargetFramework)' == 'net9.0-windows10.0.19041.0'">
-	  <PackageReference Include="Camera.MAUI">
-	    <Version>1.4.4</Version>
-	  </PackageReference>
-	  <PackageReference Include="CommunityToolkit.Maui">
-	    <Version>5.2.0</Version>
-	  </PackageReference>
-	  <PackageReference Include="Plugin.BLE">
-	    <Version>3.1.0</Version>
-	  </PackageReference>
+	  <PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
+	  <PackageReference Include="Camera.MAUI" Version="1.5.1" />
+	  <PackageReference Include="CommunityToolkit.Maui" Version="15.0.1" />
+	  <!-- BLE は Central 側としてのみ使う (PC が Peripheral)。Phase 2 以降で利用する。 -->
+	  <PackageReference Include="Plugin.BLE" Version="3.2.1" />
 	</ItemGroup>
 
 </Project>

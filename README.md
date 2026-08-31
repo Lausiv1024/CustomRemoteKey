@@ -12,7 +12,7 @@
 | プロジェクト | 内容 | ターゲット |
 |---|---|---|
 | `CustomRemoteKey/` | PC 側。WPF のタスクトレイ常駐アプリ | net10.0-windows10.0.22621.0 |
-| `Phone/` | スマホ側。.NET MAUI | net9.0-android / ios / maccatalyst / windows |
+| `Phone/` | スマホ側。.NET MAUI | net10.0-android / net10.0-ios |
 
 通信は **BLE のみ**。GATT ロールは **PC = Peripheral（GATT サーバ） / スマホ = Central**。
 ペアリング・認可・暗号通信は OS のボンディングに頼らず、アプリケーション層で行う。
@@ -23,15 +23,16 @@
 # PC 側
 dotnet build CustomRemoteKey/Desktop.csproj
 
-# スマホ側
-dotnet build Phone/Phone.csproj -f net9.0-android
+# スマホ側 (両ターゲット)
+dotnet build Phone/Phone.csproj
+dotnet build Phone/Phone.csproj -f net10.0-android
 ```
 
-`net9.0-android` のビルドには Android SDK の API 35 プラットフォームが必要。
+`net10.0-android` のビルドには Android SDK の API 36 が必要。
 未インストールの場合は次で導入できる。
 
 ```sh
-dotnet build Phone/Phone.csproj -t:InstallAndroidDependencies -f net9.0-android
+dotnet build Phone/Phone.csproj -t:InstallAndroidDependencies -f net10.0-android
 ```
 
 ## 現在の状況
@@ -43,7 +44,8 @@ Goal.md の **Phase 1 まで完了**。
 - Phase 1: PC 側を .NET Framework 4.7.2 から .NET 10 へ移行。csproj を SDK 形式に。
   TFM に Windows SDK を含めたので、`Microsoft.Windows.SDK.Contracts` なしで
   WinRT の `GattServiceProvider`（Phase 2 で使う）に到達できる
-- 両プロジェクトともビルドが通り、PC 側は起動も確認済み
+- スマホ側も .NET 10 へ。対象外の maccatalyst / tizen / windows ヘッドは削除
+- 両プロジェクトとも警告ゼロでビルドが通り、PC 側は起動も確認済み
 
 **まだ通信は一切実装されていない。** スマホのボタンを押しても PC には何も送られない。
 BLE の実装は Phase 2（疎通スパイク）以降で入る。コード中の `TODO Phase N:` が該当箇所。
