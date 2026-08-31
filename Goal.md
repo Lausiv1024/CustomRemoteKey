@@ -229,6 +229,10 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 - **レイテンシ**: connection intervalに律速される。Androidは接続優先度をHighにして7.5〜15msを狙う。
   **目標: ボタン押下からPCのキー入力まで end-to-end 50ms以下。**
 - **Windows側**: アプリが起動している間しかアドバタイズできない（常駐前提なので問題なし）。
+- **`AdvertisementStatus` は当てにならない (Phase 2a で判明)**: 正常にアドバタイズされ
+  実機から接続できている状態でも `Created` のままで、`Started` にならない。
+  **この値を健全性チェックに使ってはいけない**（`Started` を待つと永久に進まない）。
+  `Aborted` は失敗として扱ってよい。
 - **アドバタイズ枠の奪い合い (Phase 2a で判明)**: Google クイック共有 (`nearby_share`) や
   スマートフォン連携 (`PhoneExperienceHost` / `CrossDevice*`) が常時 BLE アドバタイズを
   張っていると、アダプタの枠が埋まって `ResourceInUse` → `Aborted` になる。
@@ -253,14 +257,14 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
   UIは書き換えずフレームワークだけ載せ替えた。ModernWpfUI / Hardcodet.NotifyIcon.Wpf は維持。
   あわせてスマホ側も net9.0 から net10.0 へ更新し、対象外の maccatalyst / tizen /
   windows ヘッドを削除した。
-- **Phase 2a — BLE疎通スパイク: PC側（最重要マイルストーン）** 実装済み / 実機確認待ち
+- **Phase 2a — BLE疎通スパイク: PC側（最重要マイルストーン）** ✅ 完了
   捨てて良い最小構成（PC: コンソールアプリ / スマホ: ボタン1個の画面）で
   **PC=GATTサーバ / スマホ=Central** を通す。認証なし・平文・ボタン1種だけ。
   ここで `GattServiceProvider` が期待どおり動くかを先に確かめる。ダメなら方針を見直す。
   Protection Levelは `Plain` で、OSペアリングは要求しない（以前つまずいた箇所を踏まない）。
-  `spike/BleServerSpike/` に実装済み。`IsPeripheralRoleSupported` は True で、
-  サービスと4つのcharacteristicの作成まで成功。電波が出ているかは nRF Connect で確認する
-  （手順は `spike/BleServerSpike/README.md`）。
+  `spike/BleServerSpike/` に実装。nRF Connect + Pixel 7a で疎通を確認済み。
+  Control への Write が届き、State の Notify が実機に届いた。
+  **GATT ロールの向き (PC = Peripheral) が確定した。**
 - **Phase 2b — BLE疎通スパイク: スマホ側**
   Plugin.BLE を Central として最小実装し、Pixel 7a にデプロイして end-to-end を通す。
   Android 12+ の `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT` 権限もここで入れる。

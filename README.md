@@ -37,7 +37,7 @@ dotnet build Phone/Phone.csproj -t:InstallAndroidDependencies -f net10.0-android
 
 ## 現在の状況
 
-Goal.md の **Phase 1 まで完了**。
+Goal.md の **Phase 2a まで完了**。
 
 - Phase 0: TCP ソケット通信、Wi-Fi Direct、旧 BLE 実装（GATT ロールが逆向き）を削除。
   Shift-JIS 保存だったソースを UTF-8 に変換
@@ -46,6 +46,9 @@ Goal.md の **Phase 1 まで完了**。
   WinRT の `GattServiceProvider`（Phase 2 で使う）に到達できる
 - スマホ側も .NET 10 へ。対象外の maccatalyst / tizen / windows ヘッドは削除
 - 両プロジェクトとも警告ゼロでビルドが通り、PC 側は起動も確認済み
+- Phase 2a: `spike/BleServerSpike/` で PC を BLE の Peripheral (GATT サーバ) にできることを
+  実機確認済み。GATT ロールの向きが確定した
 
-**まだ通信は一切実装されていない。** スマホのボタンを押しても PC には何も送られない。
-BLE の実装は Phase 2（疎通スパイク）以降で入る。コード中の `TODO Phase N:` が該当箇所。
+**本体にはまだ通信が一切実装されていない。** スマホのボタンを押しても PC には何も送られない。
+動作するのは `spike/BleServerSpike/` の疎通スパイクのみ。
+本体への統合は Phase 3。コード中の `TODO Phase N:` が該当箇所。

@@ -68,6 +68,18 @@ GATT ロールの向き（PC = Peripheral）が確定し、Phase 2b（Plugin.BLE
   載るのは Windows の Bluetooth デバイス名だけ。
   よって **スマホ側は Service UUID でフィルタして探す**必要がある
 - 競合アプリを止めないと `ResourceInUse` で `Aborted` になる
-- 競合を排除し `IsDiscoverable=false` にすると `AdvertisementStatus` は
-  `Created` になる（`Aborted` ではない）。実際に電波が出ているかは
-  スキャナでしか確認できないため、上記の検証手順が必要
+- 競合を排除し `IsDiscoverable=false` にすれば **実機から発見・接続できる**（検証済み）
+- **`AdvertisementStatus` は `Created` のままでも正常にアドバタイズされている。**
+  この値は健全性の判定に使えない。`Started` になるのを待つ実装をしてはいけない
+
+## 検証結果 (2026-08-31)
+
+nRF Connect + Pixel 7a で確認し、**Phase 2a は成功**。
+
+- Service UUID でのスキャンで発見でき、接続できた
+- Control へ `01 00 05 01` を Write → `opcode=0x01(ボタン) profile=0 buttonId=5 state=press` と解釈された
+- State の Notify を購読 → 通知が実機に届き、全て `Status=Success`
+- **GATT ロールの向き (PC = Peripheral) が確定**
+
+未確認: nRF Connect の既定が WriteWithResponse だったため、
+本命の **WriteWithoutResponse は未検証**。Phase 2b で確認する。
