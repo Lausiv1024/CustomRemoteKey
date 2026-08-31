@@ -4,12 +4,14 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:CustomRemoteKey"
-        mc:Ignorable="d" ResizeMode="NoResize" Loaded="Window_Loaded"
-        xmlns:ui="http://schemas.modernwpf.com/2019" Closing="Window_Closing"
+        mc:Ignorable="d" ResizeMode="NoResize"
+        xmlns:ui="http://schemas.modernwpf.com/2019"
         ui:WindowHelper.UseModernWindowStyle="True" KeyDown="Window_KeyDown"
         Title="AddDevice" Height="500" Width="450">
     <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-        <TextBlock Text="以下のQRを読み込んでデバイスを追加" Margin="20, 2"/>
-        <Image x:Name="QRImg" Margin="20" MouseDown="QRImg_MouseDown"/>
+        <TextBlock Text="デバイスの追加" FontSize="20" Margin="20,2" HorizontalAlignment="Center"/>
+        <TextBlock Margin="20" TextWrapping="Wrap" TextAlignment="Center"
+                   Text="BLEのペアリングUIはPhase 5で実装します。&#x0a;QRにはECDH公開鍵を載せ、6桁の確認コードをここに表示します。"/>
+        <Image x:Name="QRImg" Margin="20"/>
     </StackPanel>
 </Window>

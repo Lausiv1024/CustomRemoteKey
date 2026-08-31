@@ -1,0 +1,285 @@
+# CustomRemoteKeyについて現状考えているゴール。
+
+## 完成形
+- スマホを「Stream Deck的なマクロパッドに変えるアプリ」
+- スマホ側のボタンを押すと、BLEでPCにコマンドを飛ばし、PC側がホットキー入力をOSレベルで実行。
+- PC側はタスクトレイ常駐。**設定のマスターはPC側**に置き、スマホは「表示と入力」に徹する。
+- プロファイルは6面。切り替えはスマホ側から行い、PCへ通知する。
+- **プロファイルごとにボタンの数（グリッドの列数×行数）を変更できる。**
+  既定は 4×5 = 20ボタン。細かい要件（上限、リサイズ時の割り当て引き継ぎ等）は
+  Phase 5あたりで実物を触りながら固める。ただし
+  **プロトコルとデータモデルは最初からレイアウト可変を前提に作る**（後から入れると作り直しになるため）。
+- ボタンに割り当てる動作(Behaviour)は差し替え可能な形にする。
+  - 当面: ホットキー入力 / 音声再生
+  - 将来: アプリ起動、テキスト入力、任意コマンド実行
+
+## 対応プラットフォーム
+| | 対象 | 備考 |
+|---|---|---|
+| PC | **Windows のみ** | BLEはWinRT API依存。Linux/macOSは当面ゴールに含めない |
+| スマホ | **Android / iOS** | Plugin.BLEをCentralとして使うので共通コードで済む |
+
+Avalonia化の狙いは「WPF/.NET Frameworkから脱却して将来の選択肢を残す」ことであって、
+PCのマルチプラットフォーム対応そのものは現時点のゴールではない。
+
+## アーキテクチャ
+### 決定事項
+- Android / iOS : .NET MAUI
+- PC : **.NET 10 + WPF** に移行 → その後 **Avalonia** へ（段階移行。フェーズ参照）
+- 通信は **BLEのみ**。TCP・Wi-Fi Directは使用しない（既存実装は削除する）
+- 互いを認証。鍵交換を行い暗号通信を行う
+- **GATTロール: PC = Peripheral(GATTサーバ) / スマホ = Central**
+
+### GATTロールをこの向きにした理由
+- スマホ側の Plugin.BLE 3.1.0 に **Peripheral APIが存在しない**。
+  Centralなら追加実装ゼロでAndroid/iOSとも同一コードで動く。
+  （逆向きにするとAndroidは `BluetoothGattServer` の自前バインド、iOSは `CBPeripheralManager` で別実装が必要）
+- PC(Windows)は `Windows.Devices.Bluetooth.GenericAttributeProfile.GattServiceProvider` で
+  標準APIのままGATTサーバになれる。
+- ボタン押下が **Central → Peripheral の Write** になり、最短経路・最低レイテンシで送れる。
+- 設定のマスターがPCなので、**PC → スマホ の Notify** でレイアウトを配信するのが自然な向きになる。
+
+> 注意: 直近のコミット `d28639d` は逆向き（スマホ=Peripheral）で書かれている。
+> `Phone/BLEServer.cs` と `CustomRemoteKey/Networking/BLEClient.cs` は**両方とも破棄**し、
+> この方針で書き直す。
+
+## BLE GATT設計
+Service / Characteristic のUUIDは新規に採番する（既存コードの `12345678-...` は仮値なので破棄）。
+
+| 役割 | UUID | プロパティ | 向き |
+|---|---|---|---|
+| Service | `074a67bf-6c46-4d99-b802-6f5e15bceaba` | — | — |
+| Auth | `0985bbbe-c3de-4951-af0f-15fb45a83fc4` | Write / **Notify** | Central ⇄ Peripheral |
+| Control | `abd9d14b-2cd2-40d6-b6b0-aab888f87564` | **WriteWithoutResponse** | Central → Peripheral |
+| State | `efb7067d-ae62-4585-a95d-4df358b5510a` | Notify | Peripheral → Central |
+| Info | `49f804bc-a591-4948-b0c5-803fa120a807` | Read | Peripheral → Central |
+
+- アドバタイズは Service UUID + ローカル名 `CustomRemoteKey` のみ（Windowsのアドバタイズ枠は小さい）
+- `Info` はプロトコルバージョン・PC名・**各プロファイルのグリッドサイズ (cols, rows) × 6面** を返す。
+  スマホは接続直後にこれを読んで画面を組み立てる。将来の互換性判定にも使う。
+- **全CharacteristicのProtection Levelは `Plain`**。OSのペアリングは要求せず、
+  暗号と認証はすべてアプリケーション層で行う（後述）。
+
+### Control（ボタン入力 / 固定長・低レイテンシ）
+```
+byte0 : opcode
+byte1 : profile   (0-5)
+byte2 : buttonId  (0 - (cols*rows-1) の通し番号。左上から行優先)
+byte3 : state     (0 = release, 1 = press)
+```
+| opcode | 内容 |
+|---|---|
+| `0x01` | ボタン押下/離し |
+| `0x02` | プロファイル切り替え (byte1のみ有効) |
+| `0x03` | アナログ値 (スライダー。byte2=軸ID, byte3=値) ※採用するかは未決 |
+
+`buttonId` は1バイトなので最大256ボタンまで表現できる。グリッドを可変にしても
+**Controlのフォーマットは変えなくてよい**（4バイト固定長のまま）。
+
+WriteWithoutResponse を使い、ACKを待たない。取りこぼしよりレイテンシを優先する。
+ただし **press/release の対が壊れるとキーが押しっぱなしになる**ため、
+PC側は最後の press から一定時間(例: 2秒)で強制 release するウォッチドッグを持つ。
+
+### State（PC → スマホ の同期 / Notify）
+| opcode | 内容 |
+|---|---|
+| `0x10` | レイアウト送信開始 **{profile, cols, rows}** |
+| `0x11` | ボタンラベル {profile, buttonId, UTF-8文字列} |
+| `0x12` | レイアウト送信終了 {profile} |
+| `0x13` | プロファイル変更通知（PC側都合で切り替えた場合） |
+| `0x14` | エラー / 認可拒否 |
+
+`0x10` がグリッドサイズを運ぶので、**スマホ側はボタン数を一切ハードコードしない**。
+PC側でグリッドサイズが変更されたら、そのプロファイルの `0x10`〜`0x12` を再送し、
+スマホはそれを受けて画面を組み直す。
+
+BLEのデフォルトMTUは23バイト(実質20バイト)。接続後に **MTU 247 を要求**し、
+それでも入り切らないラベルはフラグメント分割する。
+
+## セキュリティ / ペアリング方針
+**OSのBLEペアリング(ボンディング)は使わない。** 以前試した際に安定して動作しなかったため、
+ペアリング・認可・暗号通信をすべてアプリケーション層で行う。
+BLEリンクは平文のまま扱い、その上に独自のセキュアチャネルを載せる。
+
+副次的な効果として、Windows側の全Characteristicを `GattProtectionLevel.Plain` にできるので、
+`GattServiceProvider` まわりで一番不安定な部分を踏まずに済む。
+
+守りたい性質は次の3つ。**最優先は(2)**。PCは受け取ったコマンドでOSレベルのキー入力を
+実行してしまうので、認証されていない相手のコマンドを実行しないことが何より重要。
+
+1. 機密性 : ボタン操作の内容が傍受されない
+2. **認証・完全性 : ペアリング済みのスマホ以外からのコマンドを実行しない / 改竄されたコマンドを実行しない**
+3. リプレイ耐性 : 記録されたパケットを再送されてもキー入力が再現されない
+
+### 使用するプリミティブ
+独自の暗号方式は作らない。すべてBCL標準の範囲で足りる。
+
+| 用途 | 実装 |
+|---|---|
+| 鍵合意 | `ECDiffieHellman` (nistP256) |
+| 鍵導出 | `HKDF` (SHA-256) |
+| 認証付き暗号 | `AesGcm` (256bit) |
+| MAC | `HMACSHA256` |
+| 定数時間比較 | `CryptographicOperations.FixedTimeEquals` |
+
+現行の「RSA-PKCS1v1.5 + AES-CBC + IV固定」は全廃する。
+
+### 初回ペアリング
+OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐOOB(帯域外)チャネルが別途必要になる**。
+ここに既存のQR実装を充てる。前回「QR廃止推奨」と書いたのはOSペアリングを使う前提だったためで、
+アプリ層に寄せる以上 **QRは残して主経路にする**。
+
+1. PCが `AddDevice` を開いた時点でエフェメラルなECDH鍵ペアを生成し、**公開鍵をQRで表示**する
+   （既存のQR生成・読み取りの導線をそのまま流用できる）。
+2. スマホがQRを読み、自分のECDH鍵ペアを生成してAuth Characteristicへ公開鍵を書き込む。
+3. 双方でECDH共有秘密を計算し、長期鍵を導出する。
+   `PairingKey = HKDF(sharedSecret, salt = pcPub || phonePub, info = "CRK-pair-v1", 32byte)`
+4. 双方が `HKDF(..., info = "CRK-confirm-v1")` から**6桁の確認コード**を導出し、
+   PC画面とスマホ画面の両方に表示してユーザーが一致を目視確認する。
+5. 一致したらPCはデバイスID・表示名・`PairingKey` を設定ファイルに、
+   スマホは `SecureStorage` に保存する。
+
+手順4は、手順1のQRを読ませている時点で中間者は排除できているので本来は冗長。
+ただし**QRを使えない端末向けのフォールバック経路**（手順1を飛ばして6桁確認だけで成立させる）を
+用意するため、常に計算・表示する形にしておく。
+
+### 接続のたびのセッション確立（Auth Characteristic上）
+`PairingKey` を長期鍵として、接続のたびに新しいセッション鍵を作る。
+長期鍵そのものは絶対に線に流さない。
+
+```
+1. Phone → PC   HELLO     { deviceId, nonceC (16B) }
+2. PC → Phone   CHALLENGE { nonceS (16B) }                        (Notify)
+3. 双方         SessionKey = HKDF(PairingKey,
+                                  salt = nonceC || nonceS,
+                                  info = "CRK-session-v1", 32B)
+4. Phone → PC   CONFIRM   { HMAC(SessionKey, "client" || nonceC || nonceS) }
+5. PC → Phone   ACCEPT    { HMAC(SessionKey, "server" || nonceC || nonceS) }   (Notify)
+```
+
+- 手順4の検証が通るまで、PCは **Control Characteristicへの書き込みを一切受け付けない**。
+  未認証の接続からのWriteは黙って捨てる。
+- 手順5でスマホ側もPCを検証する。これで相互認証になる（偽PCに繋がされても気付ける）。
+- HMACの比較は必ず `CryptographicOperations.FixedTimeEquals` で行う。
+- 切断・再接続のたびにセッション鍵を破棄して1からやり直す。
+- 未知の `deviceId` や検証失敗は State の `0x14` で返し、数回失敗したら接続を切る。
+
+### Control / State の暗号化
+確立した `SessionKey` でAES-GCMを掛ける。
+
+- **nonceは12バイト = 4バイトの方向タグ + 8バイトの単調増加カウンタ。**
+  方向タグでスマホ→PCとPC→スマホを分離し、同じ鍵で同じnonceが二度使われないようにする。
+  **GCMはnonce再利用で鍵が破れる**ので、実装上いちばん慎重にやるのはここ。
+- カウンタはセッション鍵と1対1に紐づく。セッションを張り直せば鍵が変わるので0に戻してよい。
+- 受信側は**カウンタが直前の値以下なら破棄**する。これでリプレイを防ぐ。
+- 送信フォーマット: `[counter (8B)] [ciphertext] [tag (16B)]`
+  Controlは平文4バイトなので合計28バイト。MTU 247を要求していれば余裕がある。
+
+### 廃止するもの
+- アクセスコードの `114514` 決め打ち、および代入されるだけで検証されていない `currentAccessKey`
+- デバイスごとのRSA鍵ペア毎回生成と `DeviceProperty.PubKeyXML` / `PrivateKeyXML`
+- `Server.HandleData` / `MainPage.sendEncryptionData` の `StreamWriter.Write(byte[])`
+  （`"System.Byte[]"` という文字列を暗号化して送っていた箇所。移植しない）
+
+## データモデルと永続化
+- 設定のマスターはPC。`%AppData%\CustomRemoteKey\config.json` に保存（System.Text.Json）。
+- 保持する内容
+  - `devices[]` : デバイスID / 表示名 / BLEアドレス / `PairingKey` / 登録日時
+  - `profiles[]` : 6面。各面が `{ cols, rows, buttons[] }` を持つ
+  - `buttons[]` : `{ label, behaviour { type, params } }` を `cols*rows` 個
+- **固定長配列 `[6,20]` は使わない。** 現行の `DeviceProperty` は `BehaviourBase[6,20]` /
+  `string[6,20]` を直に持っていて、これがボタン数可変を阻む。
+  可変長リスト + グリッドサイズを持つ形に置き換える。
+  PC側のUIも `ButtonCountX` / `ButtonCountY` の定数をやめ、プロファイルの値からグリッドを組む。
+- **Behaviourの「データ」と「設定UI」を分離する**。
+  現状の `InputHotKey` は WPF の `Button` / `TextBlock` / `DispatcherTimer` を自分で抱えており、
+  これがシリアライズできない直接の原因になっている（`[JsonIgnore]` だらけなのはその名残）。
+  - `HotKeyBehaviour`（POCO・シリアライズ対象・UI非依存）
+  - `HotKeyBehaviourView`（設定UIの構築。WPF実装 → 後にAvalonia実装へ差し替え）
+  に割る。これをやっておくとAvalonia移行時にロジックを触らずに済む。
+- 多態シリアライズは型判別子(`$type` 相当)を持たせる。`Behaviours/Registry.cs` を
+  「種別名 → 型」の実レジストリとして生かす（現状は登録内容が誤っていて未呼び出し）。
+
+## 使わないと決めたもの
+- TCPソケット通信（`Networking/Server.cs`, `Phone/Client.cs`, `MainPage.ConnectTo` 一式）
+- Wi-Fi Direct（`WiFiDirectManager.cs`, `Platforms/Android/Networking/`, `DeviceListFragment.cs`）
+- `Server2StSocket.cs` / `ConnectionSetting.cs`（中身の無い残骸）
+- **OSレベルのBLEペアリング / ボンディング**（以前試して安定しなかったため。アプリ層で代替する）
+
+## 既存コードの扱い
+| 対象 | 扱い |
+|---|---|
+| `Native/KeyboardHook.cs`, `Native/WinAPI.cs` | **維持**。ほぼそのまま使える |
+| `MainWindow.xaml(.cs)` | 維持しつつ整理。デバイス選択が機能していない・ダミー`"Sample"`追加・`Window_KeyDown`のデバッグ残骸を除去。`ButtonCountX/Y` 定数をやめてグリッドを動的生成に |
+| `Behaviours/*` | データ/UI分離のうえ再構成。`InputHotKey`の連打タイマーとキー合成ロジックは流用 |
+| `DeviceProperty.cs` | 永続化モデルとして再定義。`PubKeyXML`/`PrivateKeyXML` を削除し、固定長配列 `[6,20]` を可変長リスト+グリッドサイズへ |
+| `AddDevice.xaml(.cs)` | 作り直し。QRの中身をECDH公開鍵に変え、6桁確認コードの表示を追加 |
+| `Networking/*` | **全削除**し、`Ble/` として作り直し |
+| `Phone/BLEServer.cs`, `Phone/Client.cs` | **削除** |
+| `Phone/MainPage.xaml.cs` | ボタン押下→BLE送信を新規実装。TCP関連とコメントアウトの塊を除去 |
+| `Phone/QRReading.xaml(.cs)`, Camera.MAUI | **維持**。ペアリングのOOBチャネルとして使う（デバッグモードと文字化けは整理） |
+| `SettingPage.xaml.cs` の Host2IP / IP2Host | 削除（TCP時代のデバッグ用） |
+| 文字化けした日本語リテラル | UTF-8で修復（`SettingPage.xaml.cs`, `QRReading.xaml.cs`） |
+
+## 既知の制約（BLE）
+- **MTU**: 既定23バイト。接続後に247を要求する。iOSは自動で185程度。
+- **レイテンシ**: connection intervalに律速される。Androidは接続優先度をHighにして7.5〜15msを狙う。
+  **目標: ボタン押下からPCのキー入力まで end-to-end 50ms以下。**
+- **Windows側**: アプリが起動している間しかアドバタイズできない（常駐前提なので問題なし）。
+- **OSペアリングは要求しない**ため、Windows/Android/iOSのいずれでもペアリングダイアログは出ない。
+  代わりにアプリ層のセッションが確立するまでControlを受け付けない設計で担保する。
+- **iOS側**: バックグラウンドでのCentral動作に制限あり。画面表示中の利用を前提とする。
+- **Android 12+**: `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT` が必要。
+  `BLUETOOTH_SCAN` に `neverForLocation` を付けないと位置情報権限まで要求される。
+  現行 `AndroidManifest.xml` には一切書かれていないので追加する。`targetSdkVersion 31` も引き上げる。
+
+## 実装フェーズ
+リスクの高いものを先に潰す順序にする。
+
+- **Phase 0 — 掃除**
+  TCP / Wi-Fi Direct / 既存BLEコードを削除。文字化け修復。READMEを書く。
+  「動くものが減る」フェーズだが、この後の判断が全部楽になる。
+- **Phase 1 — PCを .NET 10 + WPF へ移行**
+  csprojをSDK形式に。`net10.0-windows` + `UseWPF`。WinRT参照はCsWinRTへ。
+  UIは書き換えずフレームワークだけ載せ替える。ModernWpfUI / Hardcodet.NotifyIcon.Wpf は一旦維持。
+- **Phase 2 — BLE疎通スパイク（最重要マイルストーン）**
+  捨てて良い最小構成（PC: コンソールアプリ / スマホ: ボタン1個の画面）で
+  **PC=GATTサーバ / スマホ=Central** を通す。認証なし・平文・ボタン1種だけ。
+  ここで `GattServiceProvider` が期待どおり動くかを先に確かめる。ダメなら方針を見直す。
+  Protection Levelは `Plain` で、OSペアリングは要求しない（以前つまずいた箇所を踏まない）。
+- **Phase 3 — 本体への統合**
+  スパイクの成果を本体に入れる。Controlプロトコル、押しっぱなし防止ウォッチドッグ。
+  この段階からグリッドサイズはInfo/Stateで受け渡し、スマホ側はボタン数を決め打ちしない。
+  **この時点で「スマホのボタンを押すとPCでホットキーが動く」が成立する。**
+- **Phase 4 — Behaviour分離 + 設定の永続化**
+  データ/UI分離、`Registry` の正常化、config.jsonの読み書き。
+- **Phase 5 — アプリ層のペアリングと暗号通信**
+  QRによるECDHペアリング → `PairingKey` の保存 → セッション確立 → AES-GCMでControl/Stateを保護。
+  `AddDevice` UIの作り直し、デバイス一覧・選択の修正。
+  Phase 2〜3で平文のまま通しておいた経路に、ここでセキュアチャネルを差し込む形にする。
+- **Phase 6 — レイアウト同期とグリッドサイズ可変**
+  State CharacteristicでPC→スマホへグリッドサイズとボタン名を配信。プロファイル切り替えの双方向同期。
+  PC側にグリッドサイズの変更UIを付ける。ボタン数可変の細かい要件はこのフェーズの直前に固める。
+- **Phase 7 — Behaviour拡充**
+  `PlaySound` の実装（設定UI＋実再生）。以降アプリ起動などを追加。
+- **Phase 8 — Avalonia移行**
+  BLEとロジックが安定してからUIを載せ替える。
+- **Phase 9 — iOS動作確認**
+
+## 未決事項
+- `AesGcm` がMAUIのAndroid/iOSランタイムで使えるか要検証（起動時に `AesGcm.IsSupported` を見る）。
+  使えなければAES-CBC + HMAC-SHA256のencrypt-then-MACに落とす。こちらは確実に動く。
+- ペアリングのOOB確認をQR主体にするか、6桁コード確認のみにするか。
+  QRを主・6桁をフォールバックとする前提で書いているが、カメラ依存を嫌うなら6桁のみでも成立する。
+- スライダー（アナログ入力）をプロトコルに含めるか。含めるなら何に割り当てるか（音量？）。
+- **ボタン数可変まわり（Phase 5〜6で確定させる）**
+  - グリッドサイズの上限・下限。スマホの画面幅で押せるサイズに収まる範囲を実機で決める。
+  - グリッドを縮めたときに既存の割り当てをどう扱うか（通し番号の振り直しで割り当てがずれる）。
+    行優先の通し番号ではなく (col, row) を持たせて座標で保持する案もある。
+  - サイズをプロファイルごとに変えられるようにするか、デバイス共通にするか。
+    **本ドキュメントはプロファイルごとに持てる前提で書いている**（共通にするのは後から縮められる）。
+  - プロファイル数(6面)自体も可変にするか。当面は6面固定とする。
+- PCが複数スマホの同時接続を許すか。当面は1台のみで良いか。
+- スマホ側のボタン表示をテキストのみにするか、アイコン/色まで同期するか。
+- 既知のPCへの自動再接続をどこまでやるか（アプリ起動時に自動でつなぐか）。
+- Avalonia移行時の ModernWpfUI / Hardcodet.NotifyIcon.Wpf の代替選定。

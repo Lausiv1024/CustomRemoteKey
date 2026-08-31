@@ -5,7 +5,7 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:CustomRemoteKey"
         xmlns:tb="http://www.hardcodet.net/taskbar"
-        mc:Ignorable="d" Closing="Window_Closing" KeyDown="Window_KeyDown"
+        mc:Ignorable="d" Closing="Window_Closing"
         xmlns:ui="http://schemas.modernwpf.com/2019"
         ui:WindowHelper.UseModernWindowStyle="True" 
         ResizeMode="CanMinimize"
@@ -22,7 +22,7 @@
             <tb:TaskbarIcon TrayMouseDoubleClick="TaskbarIcon_TrayMouseDoubleClick">
                 <tb:TaskbarIcon.ContextMenu>
                     <ContextMenu>
-                        <MenuItem Name="Close" Header="閉じる" Click="Close_Click"/>
+                        <MenuItem Name="CloseMenuItem" Header="閉じる" Click="Close_Click"/>
                     </ContextMenu>
                 </tb:TaskbarIcon.ContextMenu>
             </tb:TaskbarIcon>

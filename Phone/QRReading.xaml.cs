@@ -1,17 +1,15 @@
-using Phone.Data;
-using System.Security.Cryptography;
-using CommunityToolkit.Maui.Alerts;
+﻿using CommunityToolkit.Maui.Alerts;
 using CommunityToolkit.Maui.Core;
-using System.Diagnostics.CodeAnalysis;
 
 namespace Phone;
 
 public partial class QRReading : ContentPage
 {
     bool scanned = false;
-	public QRReading()
-	{
-		InitializeComponent();
+
+    public QRReading()
+    {
+        InitializeComponent();
     }
 
     private void Camera_CamerasLoaded(object sender, EventArgs e)
@@ -33,19 +31,14 @@ public partial class QRReading : ContentPage
         if (scanned) return;
         scanned = true;
         string scannedText = args.Result[0].Text;
-        Console.WriteLine("Scanned Data : \n{0}", scannedText);
+        Console.WriteLine("Scanned Data : {0}", scannedText);
         await Camera.StopCameraAsync();
         Camera.BarCodeDetectionEnabled = false;
-        scanned = true;
-        MainThread.BeginInvokeOnMainThread(() =>
-        {
-            Processing.IsRunning = true;
-        });
+
         if (DebugMode.IsToggled)
         {
-            MainThread.BeginInvokeOnMainThread(async() =>
+            MainThread.BeginInvokeOnMainThread(async () =>
             {
-                //await DisplayAlert("Detected Code", scannedText, "OK");
                 await MakeToast(scannedText);
                 await Task.Delay(1000);
                 scanned = false;
@@ -57,52 +50,18 @@ public partial class QRReading : ContentPage
                 Uri uri = new(scannedText);
                 await Browser.Default.OpenAsync(uri, BrowserLaunchMode.SystemPreferred);
             }
-
-            return;
-        };
-
-        await Task.Delay(500);
-        var aes = Aes.Create();
-
-        aes.BlockSize = 128;
-        aes.KeySize = 256;
-        //aes.Mode = CipherMode.CBC;
-        //aes.Padding = PaddingMode.PKCS7;
-        aes.GenerateIV();
-        aes.GenerateKey();
-        byte[] keyData = new byte[aes.Key.Length + aes.IV.Length];
-        MainThread.BeginInvokeOnMainThread(() => AESEncryptionData.Text = $"Aes Key : {BitConverter.ToString(aes.Key)}\nAes IV : {BitConverter.ToString(aes.IV)}");
-        Array.Copy(aes.Key, 0, keyData, 0, aes.Key.Length);
-        Array.Copy(aes.IV, 0, keyData, aes.Key.Length, aes.IV.Length);
-        DeviceAddingContext context = DeviceAddingContext.Parse(scannedText);
-        if (context != null && context.IpAddr.Length == 0)
-        {
-            MainThread.BeginInvokeOnMainThread(async() =>
-            {
-                await MakeToast("Format Error");
-            });
             return;
         }
-        RSACryptoServiceProvider rsa = new();
 
-        rsa.FromXmlString(context.RSAPublicKey);
-        byte[] encryptedCommonKey = rsa.Encrypt(keyData, false);
-
-        aes.Clear();
-        if (!await MainPage.Instance.ConnectTo(context.IpAddr, encryptedCommonKey, aes.Key, aes.IV))
-        {
-            MainThread.BeginInvokeOnMainThread(async () =>
-            {
-                await MakeToast("�ڑ����s");
-                await Navigation.PopAsync();
-            });
-            return;
-        }
-        Camera.BarCodeDetectionEnabled = true;
-        scanned = false;
+        //TODO Phase 5: ここでアプリ層ペアリングを行う。
+        //   1. QR から PC のエフェメラル ECDH 公開鍵を取り出す
+        //   2. 自分の ECDH 鍵ペアを生成し、Auth Characteristic へ公開鍵を書き込む
+        //   3. 共有秘密から PairingKey を導出し SecureStorage へ保存する
+        //   4. 6桁の確認コードを表示してユーザーに一致を確認させる
+        // 旧実装 (IP一覧の解析 + RSA で AES 鍵を暗号化 + TCP 接続) は Phase 0 で削除済み。
         MainThread.BeginInvokeOnMainThread(async () =>
         {
-            await MakeToast("Success");
+            await MakeToast("ペアリングは未実装です (Phase 5)");
             await Navigation.PopAsync();
         });
     }

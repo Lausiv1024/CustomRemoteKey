@@ -16,9 +16,8 @@ namespace CustomRemoteKey
 
         public string[,] ButtonName;
 
-        public string PubKeyXML;
-
-        public string PrivateKeyXML;
+        //TODO Phase 4: Behaviours/ButtonName の固定長配列 [6,20] をやめ、
+        //              プロファイルごとに { cols, rows, buttons[] } を持つ可変長モデルへ置き換える。
 
         public DeviceProperty()
         {

@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -52,16 +51,6 @@ namespace CustomRemoteKey
             return image;
         }
 
-        public static string[] GetIpAddr()
-        {
-            string hostName = Dns.GetHostName();
-            IPAddress[] list = Dns.GetHostAddresses(hostName);
-            var ipv4 = list.Where(ip => ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).ToArray();
-            string[] strIp = new string[ipv4.Length];
-            for (int i = 0; i < strIp.Length; i++) strIp[i] = ipv4[i].ToString();
-            return strIp;
-        }
-
         public static byte[] Hash(byte[] data)
         {
             byte[] hashData;
@@ -70,14 +59,6 @@ namespace CustomRemoteKey
                 hashData = sha256.ComputeHash(data);
             }
             return hashData;
-        }
-
-        public static void CreateRSAKeys(out string publicKey, out string privatekey)
-        {
-            RSACryptoServiceProvider rsa = new RSACryptoServiceProvider();
-            publicKey = rsa.ToXmlString(false);
-            privatekey = rsa.ToXmlString(true);
-            
         }
     }
 }

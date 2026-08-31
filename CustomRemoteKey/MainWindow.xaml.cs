@@ -1,6 +1,5 @@
 ﻿using CustomRemoteKey.Behaviours;
 using CustomRemoteKey.Native;
-using CustomRemoteKey.Networking;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -25,9 +24,6 @@ namespace CustomRemoteKey
     public partial class MainWindow : Window
     {
         public static MainWindow Instance { get; private set; }
-        internal Server MainServer { get; private set; }
-
-        Server a = null;
 
         private const int ButtonCountX = 4;
         private const int ButtonCountY = 5;
@@ -54,14 +50,7 @@ namespace CustomRemoteKey
 #if DEBUG
             this.Show();
 #endif
-            MainServer = new Server();
-            try
-            {
-                MainServer.Init();
-            } catch
-            {
-                Console.WriteLine("Failed to launch server");
-            }
+            //TODO Phase 3: ここで BLE の GATT サーバ (Peripheral) を起動する
 
             for (int i = 0; i < ButtonCountX; i++)
                 Buttons.ColumnDefinitions.Add(new ColumnDefinition());
@@ -110,6 +99,7 @@ namespace CustomRemoteKey
                 }
                 ButtonDefault = ((Button) Buttons.Children[0]).Style;
             }
+            //TODO Phase 5: ダミーデバイス。設定ファイルからの読み込みに置き換える
             devices.Add(new DeviceProperty() { Id = Guid.NewGuid(), Name = "Sample"});
 
             SelectDevice.ContextMenu = new ContextMenu();
@@ -119,7 +109,6 @@ namespace CustomRemoteKey
             item.Header = "デバイスの追加";
             item.Click += (s, e) =>
             {
-                MainServer.AcceptingNewConnection = true;
                 var dialog = new AddDevice();
                 dialog.ShowDialog();
             };
@@ -134,15 +123,6 @@ namespace CustomRemoteKey
                 SelectDevice.Content = devices[currentDevice].Name;
                 LoadProfile();
             }
-
-            MainServer.OnDeviceAdded += (s, e) =>
-            {
-                var newDevice = new DeviceProperty();
-                newDevice.Id = e.DeviceId;
-                newDevice.Name = e.DeviceName;
-                devices.Add(newDevice);
-                Dispatcher.Invoke(() => AddNewDevice(newDevice));
-            };
 
             Instance = this;
 
@@ -235,15 +215,8 @@ namespace CustomRemoteKey
             LoadProfile();
         }
 
-        private async void Window_KeyDown(object sender, KeyEventArgs e)
-        {
-            await Task.Delay(3000);
-        }
-
         private void Close_Click(object sender, RoutedEventArgs e)
         {
-            MainServer.Close();
-            Thread.Sleep(80);
             hook.Unhook();
             Application.Current.Shutdown();
         }
@@ -299,6 +272,8 @@ namespace CustomRemoteKey
             Show();
         }
 
+        //TODO Phase 3: BLE の Control Characteristic 受信から呼ぶ。
+        //              現状ボタン番号を受け取らず常に 0 番目を発火している。
         public void HandleButtonPressed()
         {
             var firstBehaviour = devices[currentDevice].Behaviours[currentProfileMode, 0];

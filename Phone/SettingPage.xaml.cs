@@ -1,37 +1,31 @@
-using System.Net;
-using System.Net.NetworkInformation;
-using System.Net.Sockets;
-using CommunityToolkit.Maui.Alerts;
+ï»¿using CommunityToolkit.Maui.Alerts;
 
 namespace Phone;
 
 public partial class SettingPage : ContentPage
 {
-	public SettingPage()
-	{
-
-		InitializeComponent();
-		
-	}
+    public SettingPage()
+    {
+        InitializeComponent();
+    }
 
     private async void Button_Clicked(object sender, EventArgs e)
     {
-        //string code = await DisplayPromptAsync("PC‚Ì’Ç‰Á", "6Œ…‚ÌƒR[ƒh‚ğ“ü—Í‚µ‚Ä‚­‚¾‚³‚¢B", maxLength : 6, keyboard : Keyboard.Numeric)
         PermissionStatus isCameraAllowed = await Permissions.CheckStatusAsync<Permissions.Camera>();
         if (isCameraAllowed != PermissionStatus.Granted)
         {
             if (isCameraAllowed == PermissionStatus.Disabled || isCameraAllowed == PermissionStatus.Unknown)
             {
-                var a = Toast.Make("ƒJƒƒ‰‚Í‚±‚ÌƒfƒoƒCƒX‚ÅƒTƒ|[ƒg‚³‚ê‚Ä‚¢‚Ü‚¹‚ñD");
+                var a = Toast.Make("ã‚«ãƒ¡ãƒ©ã¯ã“ã®ãƒ‡ãƒã‚¤ã‚¹ã§ã‚µãƒãƒ¼ãƒˆã•ã‚Œã¦ã„ã¾ã›ã‚“ï¼");
                 await a.Show();
                 return;
             }
-            await DisplayAlert("PC‚Ì’Ç‰Á", "QR‚Ì“Ç‚İæ‚è‚ÅƒJƒƒ‰‚ğg—p‚µ‚Ü‚·D\n‚±‚ÌŒã‚Ìƒ_ƒCƒAƒƒO‚ÅƒJƒƒ‰‚Ìg—p‚ğ‹–‰Â‚µ‚Ä‚­‚¾‚³‚¢D", "OK");
+            await DisplayAlert("PCã®è¿½åŠ ", "QRã®èª­ã¿å–ã‚Šã§ã‚«ãƒ¡ãƒ©ã‚’ä½¿ç”¨ã—ã¾ã™ï¼\nã“ã®å¾Œã®ãƒ€ã‚¤ã‚¢ãƒ­ã‚°ã§ã‚«ãƒ¡ãƒ©ã®ä½¿ç”¨ã‚’è¨±å¯ã—ã¦ãã ã•ã„ï¼", "OK");
             PermissionStatus status = await Permissions.RequestAsync<Permissions.Camera>();
 
             if (status != PermissionStatus.Granted)
             {
-                var a = Toast.Make("ƒJƒƒ‰‚ğg—p‚·‚é‚É‚Í‹–‰Â‚ª•K—v‚Å‚·D");
+                var a = Toast.Make("ã‚«ãƒ¡ãƒ©ã‚’ä½¿ç”¨ã™ã‚‹ã«ã¯è¨±å¯ãŒå¿…è¦ã§ã™ï¼");
                 await a.Show();
                 return;
             }
@@ -41,56 +35,11 @@ public partial class SettingPage : ContentPage
 
     private void ContentPage_Loaded_1(object sender, EventArgs e)
     {
-        DeviceName.Text = "‚±‚ÌƒfƒoƒCƒX‚Ì–¼‘O(Model)\n" + DeviceInfo.Current.Model;
+        DeviceName.Text = "ã“ã®ãƒ‡ãƒã‚¤ã‚¹ã®åå‰(Model)\n" + DeviceInfo.Current.Model;
         UserName.Text = "Manufacturer\n" + DeviceInfo.Current.Manufacturer;
     }
 
     private void ContentPage_Disappearing(object sender, EventArgs e)
     {
     }
-
-    private async void Host2IPBtn_Clicked(object sender, EventArgs e)
-    {
-        string HostName = await DisplayPromptAsync("Host2IP", "ƒzƒXƒg–¼(PC–¼)‚Ì“ü—Í");
-        if (HostName == null) return;
-        try
-        {
-            IPHostEntry ip = Dns.GetHostEntry(HostName, AddressFamily.InterNetwork);
-            await DisplayAlert("Success", ip.AddressList.ToArray()[0].ToString(), "OK");
-        } catch(Exception ex)
-        {
-            await DisplayAlert("‚¦‚ç[", $"ƒzƒXƒg‚ÌIP‚ªŒ©‚Â‚©‚è‚Ü‚¹‚ñ‚Å‚µ‚½\n—áŠOƒƒbƒZ[ƒWF{ex.Message}", "OK");
-        }
-        
-    }
-
-    private async void IP2Host_Clicked(object sender, EventArgs e)
-    {
-        string ipAddr = await DisplayPromptAsync("IP2Host", "IPƒAƒhƒŒƒX‚Ì“ü—Í");
-        if (ipAddr == null) return;
-        //try
-        //{
-        //    IPHostEntry ip = Dns.GetHostEntry(ipAddr);
-        //    await DisplayAlert("Success", ip.AddressList.ToArray()[0].ToString(), "OK");
-        //} catch (Exception ex)
-        //{
-        //    await DisplayAlert("‚¦‚ç[", $"ƒzƒXƒg‚ÌIP‚ªŒ©‚Â‚©‚è‚Ü‚¹‚ñ‚Å‚µ‚½\n—áŠOƒƒbƒZ[ƒWF{ex.Message}", "OK");
-        //}
-        try
-        {
-            var hosts = Dns.GetHostEntry("MainLsv");
-            
-            string hostList = "ƒzƒXƒg–¼\n";
-            foreach (var host in hosts.AddressList)
-            {
-                Console.WriteLine(host.ToString());
-                hostList += host.ToString() + "\n";
-            }
-        } catch (SocketException ex)
-        {
-            Console.WriteLine("Can't find MainLsv");
-            await DisplayAlert("‚¦‚ç[", $"ƒzƒXƒg‚ÌIP‚ªŒ©‚Â‚©‚è‚Ü‚¹‚ñ‚Å‚µ‚½\n—áŠOƒƒbƒZ[ƒWF{ex.Message}", "OK");
-        }
-    }
-
 }
