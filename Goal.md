@@ -54,10 +54,14 @@ Service / Characteristic のUUIDは新規に採番する（既存コードの `1
 | State | `efb7067d-ae62-4585-a95d-4df358b5510a` | Notify | Peripheral → Central |
 | Info | `49f804bc-a591-4948-b0c5-803fa120a807` | Read | Peripheral → Central |
 
-- **アドバタイズは Service UUID のみ**。ローカル名は載せない (Phase 2a で確認)。
-  `GattServiceProvider` では任意のローカル名を指定できず、載るのは Windows の
-  Bluetooth デバイス名だけ。しかもそれを載せると 31 バイトのアドバタイズ枠を超えて
-  アドバタイズが `Aborted` になる。**スマホ側は Service UUID でフィルタして探す**
+- **アドバタイズに Service UUID は載らない (Phase 2b で判明)**。
+  Windows の `GattServiceProvider` はカスタムサービスの UUID をアドバタイズに含めない。
+  実測では Windows のデバイス名 (`CompleteLocalName`) と無関係な 128bit UUID しか出ない。
+  **したがって Service UUID によるスキャンフィルタでは原理的に発見できない。**
+  サービスの有無は接続後の GATT 探索でしか判定できない。
+  → 対策は「**ペアリング QR に PC の BLE アドレスを載せ、以降はアドレス直結**」。
+    スキャンに頼らないので確定的かつ高速。初回ペアリング前のスキャンは
+    候補に順に接続してサービスの有無を見るフォールバックで凌ぐ。
 - `Info` はプロトコルバージョン・PC名・**各プロファイルのグリッドサイズ (cols, rows) × 6面** を返す。
   スマホは接続直後にこれを読んで画面を組み立てる。将来の互換性判定にも使う。
 - **全CharacteristicのProtection Levelは `Plain`**。OSのペアリングは要求せず、
@@ -132,8 +136,11 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 ここに既存のQR実装を充てる。前回「QR廃止推奨」と書いたのはOSペアリングを使う前提だったためで、
 アプリ層に寄せる以上 **QRは残して主経路にする**。
 
-1. PCが `AddDevice` を開いた時点でエフェメラルなECDH鍵ペアを生成し、**公開鍵をQRで表示**する
-   （既存のQR生成・読み取りの導線をそのまま流用できる）。
+1. PCが `AddDevice` を開いた時点でエフェメラルなECDH鍵ペアを生成し、
+   **公開鍵と PC の BLE アドレスをQRで表示**する（既存のQR生成・読み取りの導線を流用）。
+   BLEアドレスを載せるのは、Service UUID でスキャンできないため
+   （上記「アドバタイズに Service UUID は載らない」参照）。
+   スマホはこのアドレスを保存し、以降は `ConnectToKnownDeviceAsync` で直接繋ぐ。
 2. スマホがQRを読み、自分のECDH鍵ペアを生成してAuth Characteristicへ公開鍵を書き込む。
 3. 双方でECDH共有秘密を計算し、長期鍵を導出する。
    `PairingKey = HKDF(sharedSecret, salt = pcPub || phonePub, info = "CRK-pair-v1", 32byte)`
@@ -229,6 +236,8 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 - **レイテンシ**: connection intervalに律速される。Androidは接続優先度をHighにして7.5〜15msを狙う。
   **目標: ボタン押下からPCのキー入力まで end-to-end 50ms以下。**
 - **Windows側**: アプリが起動している間しかアドバタイズできない（常駐前提なので問題なし）。
+- **MTU**: 247 を要求したところ実測で 517 が取れた (Pixel 7a / Android 17)。
+  ただし端末依存なので、要求値が通らない前提のフラグメント処理は残す。
 - **`AdvertisementStatus` は当てにならない (Phase 2a で判明)**: 正常にアドバタイズされ
   実機から接続できている状態でも `Created` のままで、`Started` にならない。
   **この値を健全性チェックに使ってはいけない**（`Started` を待つと永久に進まない）。
@@ -265,9 +274,10 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
   `spike/BleServerSpike/` に実装。nRF Connect + Pixel 7a で疎通を確認済み。
   Control への Write が届き、State の Notify が実機に届いた。
   **GATT ロールの向き (PC = Peripheral) が確定した。**
-- **Phase 2b — BLE疎通スパイク: スマホ側**
-  Plugin.BLE を Central として最小実装し、Pixel 7a にデプロイして end-to-end を通す。
-  Android 12+ の `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT` 権限もここで入れる。
+- **Phase 2b — BLE疎通スパイク: スマホ側** ✅ 完了
+  Plugin.BLE を Central として `Phone/Ble/` に実装。Pixel 7a (Android 17) で end-to-end 確認済み。
+  ボタン押下が `WriteWithoutResponse` で PC に届き、State の Notify がスマホに届く。
+  MTU は 517 が取れた。送信のレイテンシ実測は 8〜31ms で目標 (50ms) 内。
 - **Phase 3 — 本体への統合**
   スパイクの成果を本体に入れる。Controlプロトコル、押しっぱなし防止ウォッチドッグ。
   この段階からグリッドサイズはInfo/Stateで受け渡し、スマホ側はボタン数を決め打ちしない。

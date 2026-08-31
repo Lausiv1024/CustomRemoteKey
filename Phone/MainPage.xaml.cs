@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
+using Phone.Ble;
 
 namespace Phone
 {
@@ -14,6 +15,9 @@ namespace Phone
         private const int ButtonCountY = 5;
 
         private int ProfileMode = 0;
+
+        readonly BleCentral _ble = new();
+        readonly List<string> _logLines = new();
 
         public static MainPage Instance { get; private set; }
 
@@ -40,6 +44,7 @@ namespace Phone
             {
                 var button = new Button();
 
+                button.Text = i.ToString();
                 button.Margin = new Thickness(6);
                 button.Released += ControlButtonUp;
                 button.Pressed += ControlButtonDown;
@@ -55,7 +60,53 @@ namespace Phone
             Grid.SetColumnSpan(slider, ButtonCountX);
             ControlButtonDeck.Children.Add(slider);
 
+            _ble.Log += AppendLog;
+
             Instance = this;
+        }
+
+        void AppendLog(string message)
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                _logLines.Add($"{DateTime.Now:HH:mm:ss.fff} {message}");
+                if (_logLines.Count > 60) _logLines.RemoveRange(0, _logLines.Count - 60);
+                LogLabel.Text = string.Join("\n", _logLines);
+                LogScroll.ScrollToAsync(0, LogLabel.Height, false);
+                UpdateConnectionState();
+            });
+        }
+
+        void UpdateConnectionState()
+        {
+            ConnectionState.Text = _ble.IsConnected ? "接続済み" : "未接続";
+            ConnectButton.Text = _ble.IsConnected ? "切断" : "接続";
+        }
+
+        private async void ConnectButton_Clicked(object sender, EventArgs e)
+        {
+            ConnectButton.IsEnabled = false;
+            try
+            {
+                if (_ble.IsConnected)
+                {
+                    await _ble.DisconnectAsync();
+                }
+                else
+                {
+                    if (!await BlePermissions.RequestAsync())
+                    {
+                        AppendLog("BLE の権限が許可されませんでした。");
+                        return;
+                    }
+                    await _ble.ConnectAsync();
+                }
+            }
+            finally
+            {
+                ConnectButton.IsEnabled = true;
+                UpdateConnectionState();
+            }
         }
 
         private Button GetControlButton(int column, int row)
@@ -65,44 +116,50 @@ namespace Phone
                 .Where(b => Grid.GetRow(b) == row && Grid.GetColumn(b) == column).FirstOrDefault();
         }
 
-        private void OnProfileButtonPressed(object sender, EventArgs e)
+        static int ButtonIdOf(Button button) =>
+            Grid.GetRow(button) * ButtonCountX + Grid.GetColumn(button);
+
+        private async void OnProfileButtonPressed(object sender, EventArgs e)
         {
             var button = sender as Button;
             ProfileMode = Grid.GetColumn(button);
             HapticFeedback.Default.Perform(HapticFeedbackType.LongPress);
-            //TODO Phase 3: Control opcode 0x02 (プロファイル切り替え) を PC へ送る
+            await _ble.SendProfileChangeAsync(ProfileMode);
         }
 
         private async void ControlButtonDown(object sender, EventArgs e)
         {
             HapticFeedback.Default.Perform(HapticFeedbackType.LongPress);
             Button button = (Button)sender;
-            //TODO Phase 3: Control opcode 0x01 { ProfileMode, buttonId, state = 1 } を PC へ送る
+            await _ble.SendButtonAsync(ProfileMode, ButtonIdOf(button), pressed: true);
+
             hapticCooldown[Grid.GetColumn(button), Grid.GetRow(button)] = true;
             await Task.Delay(100);
             hapticCooldown[Grid.GetColumn(button), Grid.GetRow(button)] = false;
         }
 
-        private void ControlButtonUp(object sender, EventArgs e)
+        private async void ControlButtonUp(object sender, EventArgs e)
         {
             Button button = (Button)sender;
-            //TODO Phase 3: Control opcode 0x01 { ProfileMode, buttonId, state = 0 } を PC へ送る
+            await _ble.SendButtonAsync(ProfileMode, ButtonIdOf(button), pressed: false);
+
             if (!hapticCooldown[Grid.GetColumn(button), Grid.GetRow(button)])
                 HapticFeedback.Default.Perform(HapticFeedbackType.Click);
         }
 
-        private void ContentPage_Disappearing(object sender, EventArgs e)
+        private async void ContentPage_Disappearing(object sender, EventArgs e)
         {
 #if ANDROID
             DeviceDisplay.Current.KeepScreenOn = false;
 #endif
-            //TODO Phase 3: BLE の接続を切る
+            await _ble.DisconnectAsync();
             Debug.WriteLine("Disappearing");
         }
 
         private void ContentPage_Appearing(object sender, EventArgs e)
         {
             DeviceDisplay.Current.KeepScreenOn = true;
+            UpdateConnectionState();
         }
 
         private async void ToolbarItem_Clicked(object sender, EventArgs e)

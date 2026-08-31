@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8" ?>
+<?xml version="1.0" encoding="utf-8" ?>
 <ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
              x:Class="Phone.MainPage" Title="Controls" Disappearing="ContentPage_Disappearing" Appearing="ContentPage_Appearing">
@@ -11,15 +11,27 @@
     </ContentPage.ToolbarItems>
     <Grid x:Name="AllParent">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="80"/>
             <RowDefinition/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <Grid x:Name="ProfileSelect">
+        <!-- TODO Phase 2b 用のデバッグ UI。Phase 3 で接続まわりを整理したら畳む -->
+        <Grid Margin="5,5,5,0" ColumnDefinitions="*,Auto">
+            <Label x:Name="ConnectionState" Text="未接続" VerticalOptions="Center" Margin="8,0"/>
+            <Button x:Name="ConnectButton" Grid.Column="1" Text="接続" Clicked="ConnectButton_Clicked"/>
+        </Grid>
+
+        <Grid x:Name="ProfileSelect" Grid.Row="1">
 
         </Grid>
-        <Grid Grid.Row="1" x:Name="ControlButtonDeck" Margin="5,30,5,5">
-            
+        <Grid Grid.Row="2" x:Name="ControlButtonDeck" Margin="5,30,5,5">
+
         </Grid>
+
+        <ScrollView Grid.Row="3" x:Name="LogScroll" HeightRequest="140" Margin="5">
+            <Label x:Name="LogLabel" FontSize="11" FontFamily="Monospace" LineBreakMode="WordWrap"/>
+        </ScrollView>
     </Grid>
 </ContentPage>

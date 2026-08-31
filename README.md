@@ -37,7 +37,7 @@ dotnet build Phone/Phone.csproj -t:InstallAndroidDependencies -f net10.0-android
 
 ## 現在の状況
 
-Goal.md の **Phase 2a まで完了**。
+Goal.md の **Phase 2 (2a / 2b) まで完了**。
 
 - Phase 0: TCP ソケット通信、Wi-Fi Direct、旧 BLE 実装（GATT ロールが逆向き）を削除。
   Shift-JIS 保存だったソースを UTF-8 に変換
@@ -48,7 +48,10 @@ Goal.md の **Phase 2a まで完了**。
 - 両プロジェクトとも警告ゼロでビルドが通り、PC 側は起動も確認済み
 - Phase 2a: `spike/BleServerSpike/` で PC を BLE の Peripheral (GATT サーバ) にできることを
   実機確認済み。GATT ロールの向きが確定した
+- Phase 2b: `Phone/Ble/` にスマホ側 (Central) を実装。Pixel 7a で end-to-end 確認済み。
+  ボタン押下が PC に届き、PC からの通知がスマホに届く
 
-**本体にはまだ通信が一切実装されていない。** スマホのボタンを押しても PC には何も送られない。
-動作するのは `spike/BleServerSpike/` の疎通スパイクのみ。
+スマホのボタンを押すと PC の GATT サーバまでイベントが届くところまで動く。
+ただし **PC 側は疎通スパイク (`spike/BleServerSpike/`) が受けているだけで、
+本体 (WPF) はまだ BLE を実装しておらず、実際のキー入力は行われない。**
 本体への統合は Phase 3。コード中の `TODO Phase N:` が該当箇所。

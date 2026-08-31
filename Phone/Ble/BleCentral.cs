@@ -1,0 +1,391 @@
+using Plugin.BLE;
+using Plugin.BLE.Abstractions;
+using Plugin.BLE.Abstractions.Contracts;
+using Plugin.BLE.Abstractions.EventArgs;
+
+namespace Phone.Ble;
+
+/// <summary>
+/// Phase 2b の疎通用 Central 実装。
+///
+/// PC (Peripheral) の GATT サーバに接続し、Control へボタンイベントを書き、
+/// State の通知を受け取る。認証・暗号化は無し（Phase 5 で入れる）。
+/// </summary>
+internal sealed class BleCentral
+{
+    readonly IBluetoothLE _ble = CrossBluetoothLE.Current;
+    readonly IAdapter _adapter;
+
+    IDevice _device;
+    ICharacteristic _control;
+    ICharacteristic _state;
+
+    public event Action<string> Log;
+    public event Action<byte[]> StateReceived;
+
+    public bool IsConnected => _device is { State: DeviceState.Connected } && _control is not null;
+
+    public BleCentral()
+    {
+        _adapter = _ble.Adapter;
+        _adapter.DeviceConnectionLost += (_, e) =>
+        {
+            Report($"接続が切れました: {e.Device?.Name}");
+            Cleanup();
+        };
+        _adapter.DeviceDisconnected += (_, e) =>
+        {
+            Report($"切断されました: {e.Device?.Name}");
+            Cleanup();
+        };
+    }
+
+    void Report(string message)
+    {
+        System.Diagnostics.Debug.WriteLine($"[BLE] {message}");
+        Log?.Invoke(message);
+    }
+
+    public async Task<bool> ConnectAsync(CancellationToken ct = default)
+    {
+        if (IsConnected) return true;
+
+        if (!_ble.IsAvailable)
+        {
+            Report("この端末は BLE に対応していません。");
+            return false;
+        }
+        if (!_ble.IsOn)
+        {
+            Report("Bluetooth がオフです。オンにしてください。");
+            return false;
+        }
+
+        var device = await ScanForServerAsync(ct);
+        if (device is null) return false;
+
+        try
+        {
+            Report($"接続中: {device.Name ?? "(名前なし)"} / {device.Id}");
+            // 探索時に接続済みの場合がある (サービス確認のため接続するので)
+            if (device.State != DeviceState.Connected)
+            {
+                // forceBleTransport: BR/EDR ではなく BLE で繋ぐことを明示する
+                await _adapter.ConnectToDeviceAsync(
+                    device,
+                    new ConnectParameters(false, true, ConnectionParameterSet.Balanced, true),
+                    ct);
+            }
+            _device = device;
+
+            // 既定 MTU 23 では State のラベルが載らないので広げる
+            var mtu = await _device.RequestMtuAsync(CrkProtocol.DesiredMtu, ct);
+            Report($"MTU: {mtu}");
+
+            // ボタン入力のレイテンシは connection interval に律速される
+            _device.UpdateConnectionInterval(ConnectionInterval.High);
+
+            var service = await _device.GetServiceAsync(CrkProtocol.ServiceUuid, ct);
+            if (service is null)
+            {
+                Report("サービスが見つかりません。");
+                await DisconnectAsync();
+                return false;
+            }
+
+            _control = await service.GetCharacteristicAsync(CrkProtocol.ControlUuid);
+            _state = await service.GetCharacteristicAsync(CrkProtocol.StateUuid);
+            if (_control is null || _state is null)
+            {
+                Report("Control / State の characteristic が見つかりません。");
+                await DisconnectAsync();
+                return false;
+            }
+
+            // ACK を待たない。取りこぼしよりレイテンシを優先する。
+            _control.WriteType = CharacteristicWriteType.WithoutResponse;
+
+            _state.ValueUpdated += OnStateUpdated;
+            await _state.StartUpdatesAsync(ct);
+
+            await ReadInfoAsync(service, ct);
+
+            Report("接続完了。");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            Report("接続を中止しました。");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Report($"接続に失敗: {ex.Message}");
+            Cleanup();
+            return false;
+        }
+    }
+
+    async Task<IDevice> ScanForServerAsync(CancellationToken ct)
+    {
+        // PC 側はローカル名を載せられないため、Service UUID でフィルタする。
+        // (Windows の GattServiceProvider は任意のローカル名を指定できず、
+        //  名前を載せると 31 バイトのアドバタイズ枠を超えてしまう)
+        var found = new TaskCompletionSource<IDevice>();
+
+        void OnDiscovered(object sender, DeviceEventArgs e)
+        {
+            Report($"発見: {e.Device.Name ?? "(名前なし)"} RSSI={e.Device.Rssi}");
+            found.TrySetResult(e.Device);
+        }
+
+        _adapter.DeviceDiscovered += OnDiscovered;
+        _adapter.ScanMode = ScanMode.LowLatency;
+        _adapter.ScanTimeout = 15000;
+
+        try
+        {
+            Report("スキャン中 (Service UUID フィルタ)...");
+            _adapter.ScanTimeout = 8000;
+            var scan = _adapter.StartScanningForDevicesAsync(
+                new ScanFilterOptions { ServiceUuids = [CrkProtocol.ServiceUuid] },
+                deviceFilter: null,
+                allowDuplicatesKey: false,
+                cancellationToken: ct);
+
+            var completed = await Task.WhenAny(found.Task, scan);
+            await _adapter.StopScanningForDevicesAsync();
+
+            if (completed == found.Task)
+                return await found.Task;
+        }
+        finally
+        {
+            _adapter.DeviceDiscovered -= OnDiscovered;
+        }
+
+        // フィルタで見つからないことがある。Windows の GattServiceProvider は
+        // アドバタイズに Service UUID を載せないことがあり、その場合
+        // Android の ScanFilter では引っかからない。
+        Report("フィルタで見つからず。フィルタなしで再スキャンします。");
+        return await ScanUnfilteredAsync(ct);
+    }
+
+    /// <summary>
+    /// フィルタなしでスキャンし、広告内容をログに出しつつ候補を探す。
+    /// 診断も兼ねる。
+    /// </summary>
+    async Task<IDevice> ScanUnfilteredAsync(CancellationToken ct)
+    {
+        var candidates = new Dictionary<Guid, IDevice>();
+
+        void OnDiscovered(object sender, DeviceEventArgs e)
+        {
+            var d = e.Device;
+            if (!candidates.TryAdd(d.Id, d)) return;
+
+            var types = d.AdvertisementRecords is null
+                ? "(記録なし)"
+                : string.Join(",", d.AdvertisementRecords.Select(r => r.Type.ToString()));
+            Report($"  {d.Name ?? "(名前なし)"} RSSI={d.Rssi} [{types}]");
+
+            // 128bit UUID を広告している端末は生バイトも出す (照合が合わない原因の切り分け用)
+            if (d.AdvertisementRecords is not null)
+            {
+                foreach (var r in d.AdvertisementRecords)
+                {
+                    if (r.Type is AdvertisementRecordType.UuidsComplete128Bit
+                                or AdvertisementRecordType.UuidsIncomplete128Bit && r.Data is not null)
+                        Report($"      {r.Type}: {Convert.ToHexString(r.Data)}");
+                }
+            }
+        }
+
+        _adapter.DeviceDiscovered += OnDiscovered;
+        _adapter.ScanTimeout = 10000;
+        try
+        {
+            await _adapter.StartScanningForDevicesAsync(
+                scanFilterOptions: null, deviceFilter: null, allowDuplicatesKey: false, cancellationToken: ct);
+            await _adapter.StopScanningForDevicesAsync();
+        }
+        finally
+        {
+            _adapter.DeviceDiscovered -= OnDiscovered;
+        }
+
+        // Windows の GattServiceProvider はカスタムサービスの UUID を
+        // アドバタイズに載せない。よって「接続してサービスを列挙する」でしか判定できない。
+        // 名前を持つ端末を電波の強い順に試す。
+        var probeTargets = candidates.Values
+            .Where(d => !string.IsNullOrEmpty(d.Name))
+            .OrderByDescending(d => d.Rssi)
+            .Take(5)
+            .ToList();
+
+        Report($"{candidates.Count} 台を検出。うち {probeTargets.Count} 台に接続して確認します。");
+
+        foreach (var d in probeTargets)
+        {
+            if (ct.IsCancellationRequested) break;
+            Report($"  確認中: {d.Name} (RSSI={d.Rssi})");
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(10));
+
+                await _adapter.ConnectToDeviceAsync(
+                    d, new ConnectParameters(false, true, ConnectionParameterSet.Balanced, true), timeout.Token);
+
+                var svc = await d.GetServiceAsync(CrkProtocol.ServiceUuid, timeout.Token);
+                if (svc is not null)
+                {
+                    Report($"  一致: {d.Name}");
+                    return d;
+                }
+
+                Report("  サービスなし。切断します。");
+                await _adapter.DisconnectDeviceAsync(d);
+            }
+            catch (Exception ex)
+            {
+                Report($"  確認失敗: {ex.Message}");
+                try { await _adapter.DisconnectDeviceAsync(d); } catch { }
+            }
+        }
+
+        Report("対象の PC が見つかりませんでした。");
+        return null;
+    }
+
+    static bool AdvertisesOurService(IDevice device)
+    {
+        if (device.AdvertisementRecords is null) return false;
+
+        foreach (var record in device.AdvertisementRecords)
+        {
+            if (record.Type is not (AdvertisementRecordType.UuidsComplete128Bit
+                                    or AdvertisementRecordType.UuidsIncomplete128Bit))
+                continue;
+
+            var data = record.Data;
+            if (data is null) continue;
+
+            for (int offset = 0; offset + 16 <= data.Length; offset += 16)
+            {
+                var chunk = data.AsSpan(offset, 16);
+                // BLE は 128bit UUID をリトルエンディアンで載せる。
+                // 念のため両方の解釈で照合する。
+                if (ToGuidLittleEndian(chunk) == CrkProtocol.ServiceUuid) return true;
+                if (new Guid(chunk, bigEndian: true) == CrkProtocol.ServiceUuid) return true;
+            }
+        }
+        return false;
+    }
+
+    static Guid ToGuidLittleEndian(ReadOnlySpan<byte> bytes)
+    {
+        Span<byte> reversed = stackalloc byte[16];
+        for (int i = 0; i < 16; i++)
+            reversed[i] = bytes[15 - i];
+        return new Guid(reversed, bigEndian: true);
+    }
+
+    async Task ReadInfoAsync(IService service, CancellationToken ct)
+    {
+        try
+        {
+            var info = await service.GetCharacteristicAsync(CrkProtocol.InfoUuid);
+            if (info is null) return;
+
+            var result = await info.ReadAsync(ct);
+            var data = result.data;
+            if (data is null || data.Length < 2) return;
+
+            // [0]=プロトコルバージョン [1]=プロファイル数 [2..]=(cols, rows) x N [残り]=PC名
+            int profiles = data[1];
+            int nameOffset = 2 + profiles * 2;
+            string pcName = data.Length > nameOffset
+                ? System.Text.Encoding.UTF8.GetString(data, nameOffset, data.Length - nameOffset)
+                : "(不明)";
+
+            Report($"Info: version={data[0]} profiles={profiles} pc={pcName}");
+            for (int i = 0; i < profiles && 2 + i * 2 + 1 < data.Length; i++)
+                Report($"  profile{i}: {data[2 + i * 2]}x{data[2 + i * 2 + 1]}");
+        }
+        catch (Exception ex)
+        {
+            Report($"Info の読み取りに失敗: {ex.Message}");
+        }
+    }
+
+    void OnStateUpdated(object sender, CharacteristicUpdatedEventArgs e)
+    {
+        var data = e.Characteristic.Value;
+        if (data is null || data.Length == 0) return;
+
+        Report($"State 受信: {Convert.ToHexString(data)}");
+        StateReceived?.Invoke(data);
+    }
+
+    /// <summary>ボタン押下 / 離しを送る。レイテンシ計測のため所要時間も出す。</summary>
+    public async Task SendButtonAsync(int profile, int buttonId, bool pressed)
+    {
+        if (!IsConnected) return;
+
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await _control.WriteAsync(CrkProtocol.ButtonEvent(profile, buttonId, pressed));
+            sw.Stop();
+            Report($"送信 profile={profile} button={buttonId} {(pressed ? "press" : "release")} ({sw.Elapsed.TotalMilliseconds:F1}ms)");
+        }
+        catch (Exception ex)
+        {
+            Report($"送信に失敗: {ex.Message}");
+        }
+    }
+
+    public async Task SendProfileChangeAsync(int profile)
+    {
+        if (!IsConnected) return;
+
+        try
+        {
+            await _control.WriteAsync(CrkProtocol.ProfileChange(profile));
+            Report($"送信 プロファイル切替 -> {profile}");
+        }
+        catch (Exception ex)
+        {
+            Report($"送信に失敗: {ex.Message}");
+        }
+    }
+
+    public async Task DisconnectAsync()
+    {
+        try
+        {
+            if (_state is not null)
+                await _state.StopUpdatesAsync();
+            if (_device is not null)
+                await _adapter.DisconnectDeviceAsync(_device);
+        }
+        catch (Exception ex)
+        {
+            Report($"切断時の例外: {ex.Message}");
+        }
+        finally
+        {
+            Cleanup();
+        }
+    }
+
+    void Cleanup()
+    {
+        if (_state is not null)
+            _state.ValueUpdated -= OnStateUpdated;
+        _state = null;
+        _control = null;
+        _device = null;
+    }
+}

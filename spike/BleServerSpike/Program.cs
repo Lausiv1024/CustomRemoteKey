@@ -424,11 +424,14 @@ internal static class Program
         if (autoExitSeconds > 0 || Console.IsInputRedirected)
         {
             int limit = autoExitSeconds > 0 ? autoExitSeconds : 30;
-            Console.WriteLine($"(キー操作なしモード: {limit} 秒間アドバタイズ状態を監視します)");
+            Console.WriteLine($"(キー操作なしモード: {limit} 秒間動作。購読者がいれば5秒ごとに State を通知します)");
             for (int i = 1; i <= limit; i++)
             {
                 await Task.Delay(1000);
-                Console.WriteLine($"  {i,3} 秒: AdvertisementStatus = {provider.AdvertisementStatus}");
+
+                // スマホ側の Notify 受信も検証したいので、購読者がいれば定期的に送る
+                if (i % 5 == 0 && _state.SubscribedClients.Count > 0)
+                    await SendTestNotificationAsync();
             }
             return;
         }
