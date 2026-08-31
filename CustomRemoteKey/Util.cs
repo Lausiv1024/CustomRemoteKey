@@ -1,38 +1,11 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Drawing;
 using System.IO;
-using System.Linq;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
-using System.Threading.Tasks;
-using System.Windows;
-using System.Windows.Interop;
-using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 namespace CustomRemoteKey
 {
     public class Util
     {
-        [DllImport("gdi32.dll", EntryPoint = "DeleteObject")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool DeleteObject([In] IntPtr obj);
-
-        public static ImageSource ToImageSource(Bitmap bitmap)
-        {
-            var handle = bitmap.GetHbitmap();
-            try
-            {
-                return Imaging.CreateBitmapSourceFromHBitmap(handle,
-                    IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-            } finally
-            {
-                DeleteObject(handle);
-            }
-        }
-
         public static BitmapImage ToBitmapImage(byte[] imageData)
         {
             if (imageData == null || imageData.Length == 0) return null;

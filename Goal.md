@@ -236,12 +236,13 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 ## 実装フェーズ
 リスクの高いものを先に潰す順序にする。
 
-- **Phase 0 — 掃除**
+- **Phase 0 — 掃除** ✅ 完了
   TCP / Wi-Fi Direct / 既存BLEコードを削除。文字化け修復。READMEを書く。
   「動くものが減る」フェーズだが、この後の判断が全部楽になる。
-- **Phase 1 — PCを .NET 10 + WPF へ移行**
-  csprojをSDK形式に。`net10.0-windows` + `UseWPF`。WinRT参照はCsWinRTへ。
-  UIは書き換えずフレームワークだけ載せ替える。ModernWpfUI / Hardcodet.NotifyIcon.Wpf は一旦維持。
+- **Phase 1 — PCを .NET 10 + WPF へ移行** ✅ 完了
+  csprojをSDK形式に。TFMは `net10.0-windows10.0.22621.0`（WinRTのGATTサーバAPIに到達するため）。
+  `Microsoft.Windows.SDK.Contracts` は不要になったので削除。
+  UIは書き換えずフレームワークだけ載せ替えた。ModernWpfUI / Hardcodet.NotifyIcon.Wpf は維持。
 - **Phase 2 — BLE疎通スパイク（最重要マイルストーン）**
   捨てて良い最小構成（PC: コンソールアプリ / スマホ: ボタン1個の画面）で
   **PC=GATTサーバ / スマホ=Central** を通す。認証なし・平文・ボタン1種だけ。
