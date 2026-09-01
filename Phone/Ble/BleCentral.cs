@@ -335,10 +335,20 @@ internal sealed class BleCentral
 
         try
         {
+            var payload = CrkProtocol.ButtonEvent(profile, buttonId, pressed);
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            await _control.WriteAsync(CrkProtocol.ButtonEvent(profile, buttonId, pressed));
+            await _control.WriteAsync(payload);
             sw.Stop();
             Report($"送信 profile={profile} button={buttonId} {(pressed ? "press" : "release")} ({sw.Elapsed.TotalMilliseconds:F1}ms)");
+
+            if (!pressed)
+            {
+                // WriteWithoutResponse は ACK が無いので取りこぼしうる。
+                // release が落ちるとキーが押しっぱなしになるため保険で二重に送る。
+                // PC 側は二重の release を無視する。
+                await Task.Delay(20);
+                await _control.WriteAsync(payload);
+            }
         }
         catch (Exception ex)
         {

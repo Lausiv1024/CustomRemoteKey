@@ -20,8 +20,25 @@ namespace CustomRemoteKey.Behaviours
         private Button HotKeySettingButton { get; set; }
         [JsonIgnore]
         DispatcherTimer timer = new DispatcherTimer();
-        private int rendaCount = 0;
-        
+
+        /// <summary>
+        /// 連打が始まるまでの待ち時間。ここが短いと、短くタップしたつもりでも
+        /// 複数文字が入力されてしまう。Windows のキーリピートに倣って間を空ける。
+        /// </summary>
+        static readonly TimeSpan RepeatDelay = TimeSpan.FromMilliseconds(400);
+
+        /// <summary>連打の間隔。毎秒約30回。</summary>
+        static readonly TimeSpan RepeatInterval = TimeSpan.FromMilliseconds(33);
+
+        /// <summary>
+        /// 押下中かどうか。DispatcherTimer は Stop() してもキュー済みの Tick が
+        /// 発火しうるので、これで守らないと KeyUp の後に KeyDown が飛んで
+        /// キーが押しっぱなしになる。
+        /// </summary>
+        [JsonIgnore]
+        private bool isPressed = false;
+
+
         public bool HasWin { get; set; }
         public bool HasShift { get; set; }
         public bool HasCtrl { get; set; }
@@ -63,17 +80,30 @@ namespace CustomRemoteKey.Behaviours
                 MainWindow.Instance.IsInHotKeySetting = false;
             };
             setKeyCode(Key);
-            timer.Interval = TimeSpan.FromMilliseconds(10);
-            timer.Tick += (s, e) =>
-            {
-                rendaCount++;
-                if (rendaCount > 5)
-                    SimulateKeydown();
-            };
+            timer.Interval = RepeatDelay;
+            timer.Tick += OnRepeatTick;
+        }
+
+        private void OnRepeatTick(object sender, EventArgs e)
+        {
+            // Stop() 後に遅れて発火した Tick を捨てる。
+            // これが無いと KeyUp の後に KeyDown が飛んでキーが戻らなくなる。
+            if (!isPressed) return;
+
+            // 初回だけ RepeatDelay 待ち、以降は RepeatInterval で連打する
+            if (timer.Interval != RepeatInterval)
+                timer.Interval = RepeatInterval;
+
+            SimulateKeydown();
         }
 
         public override bool OnButtonPressed()
         {
+            // press が重複して届いても二重に押さない
+            if (isPressed) return true;
+
+            isPressed = true;
+            timer.Interval = RepeatDelay;
             timer.Start();
             SimulateKeydown();
             return true;
@@ -90,8 +120,12 @@ namespace CustomRemoteKey.Behaviours
 
         public override bool OnButtonReleased()
         {
+            // ウォッチドッグによる強制解除の後に実際の release が届くことがある。
+            // スマホ側は release を二重送信するので、ここは冪等にしておく。
+            if (!isPressed) return true;
+
+            isPressed = false;
             timer.Stop();
-            rendaCount = 0;
             if (HasWin) WinAPI.KeyUp((int)System.Windows.Forms.Keys.LWin);
             if (HasCtrl) WinAPI.KeyUp((int)System.Windows.Forms.Keys.LControlKey);
             if (HasShift) WinAPI.KeyUp((int)System.Windows.Forms.Keys.LShiftKey);

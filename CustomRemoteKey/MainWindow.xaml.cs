@@ -38,8 +38,11 @@ namespace CustomRemoteKey
         /// Control は WriteWithoutResponse (ACK なし) なので実際に起こりうる。
         /// </summary>
         static readonly TimeSpan StuckKeyTimeout = TimeSpan.FromSeconds(2);
-        readonly Dictionary<(int Profile, int ButtonId), DateTime> pressedButtons =
-            new Dictionary<(int, int), DateTime>();
+
+        // press したときの Behaviour インスタンスをそのまま覚えておく。
+        // 押下中に割り当てが変わっても、release を取り違えない。
+        readonly Dictionary<(int Profile, int ButtonId), (DateTime At, BehaviourBase Behaviour)> pressedButtons =
+            new Dictionary<(int, int), (DateTime, BehaviourBase)>();
         DispatcherTimer stuckKeyWatchdog;
 
         int currentProfileMode = 0;
@@ -336,22 +339,28 @@ namespace CustomRemoteKey
             if (buttonId < 0 || buttonId >= DeviceProperty.ButtonsPerProfile) return;
 
             var key = (profile, buttonId);
-            if (pressed)
-                pressedButtons[key] = DateTime.UtcNow;
-            else
-                pressedButtons.Remove(key);
 
-            var behaviour = devices[currentDevice].Behaviours[profile, buttonId];
-            if (behaviour == null)
+            if (pressed)
             {
-                Console.WriteLine("Button {0}/{1}: Behaviour 未設定", profile, buttonId);
-                return;
-            }
-
-            if (pressed)
+                var behaviour = devices[currentDevice].Behaviours[profile, buttonId];
+                if (behaviour == null)
+                {
+                    Console.WriteLine("Button {0}/{1}: Behaviour 未設定", profile, buttonId);
+                    return;
+                }
+                pressedButtons[key] = (DateTime.UtcNow, behaviour);
                 behaviour.OnButtonPressed();
+            }
             else
-                behaviour.OnButtonReleased();
+            {
+                // press 時に覚えた Behaviour を解放する。
+                // 既にウォッチドッグが解除済みなら何もしない。
+                if (pressedButtons.TryGetValue(key, out var entry))
+                {
+                    pressedButtons.Remove(key);
+                    entry.Behaviour.OnButtonReleased();
+                }
+            }
         }
 
         private void HandleProfileChange(int profile)
@@ -372,29 +381,23 @@ namespace CustomRemoteKey
 
             var now = DateTime.UtcNow;
             var stuck = pressedButtons
-                .Where(entry => now - entry.Value > StuckKeyTimeout)
-                .Select(entry => entry.Key)
+                .Where(entry => now - entry.Value.At > StuckKeyTimeout)
                 .ToList();
 
-            foreach (var key in stuck)
+            foreach (var entry in stuck)
             {
-                Console.WriteLine("Watchdog: {0}/{1} の release が届かないため強制解除", key.Profile, key.ButtonId);
-                pressedButtons.Remove(key);
-                ReleaseBehaviour(key.Profile, key.ButtonId);
+                Console.WriteLine("Watchdog: {0}/{1} の release が届かないため強制解除",
+                    entry.Key.Profile, entry.Key.ButtonId);
+                pressedButtons.Remove(entry.Key);
+                entry.Value.Behaviour.OnButtonReleased();
             }
         }
 
         private void ReleaseAllPressed()
         {
-            foreach (var key in pressedButtons.Keys.ToList())
-                ReleaseBehaviour(key.Profile, key.ButtonId);
+            foreach (var entry in pressedButtons.Values.ToList())
+                entry.Behaviour.OnButtonReleased();
             pressedButtons.Clear();
-        }
-
-        private void ReleaseBehaviour(int profile, int buttonId)
-        {
-            if (currentDevice < 0 || currentDevice >= devices.Count) return;
-            devices[currentDevice].Behaviours[profile, buttonId]?.OnButtonReleased();
         }
     }
 }
