@@ -218,6 +218,33 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 ただし**QRを使えない端末向けのフォールバック経路**（手順1を飛ばして6桁確認だけで成立させる）を
 用意するため、常に計算・表示する形にしておく。
 
+#### QRの中身 (Phase 5b で確定)
+```
+CRK1:<base64(pubX||pubY)>:<BLEアドレスの16進12桁>
+```
+BLEアドレスはコロン無しの大文字16進。Plugin.BLE の Android 実装はMACの6バイトを
+Guidの末尾6バイトに置いたものをデバイスIDにしているので、同じ規則で組み直せば
+スキャンを飛ばして `ConnectToKnownDeviceAsync` で直結できる。
+**iOSのデバイスIDは端末ごとに割り振られる別物なのでこの変換は使えない**（Phase 9 の課題）。
+
+#### Auth のメッセージ (Phase 5b で確定)
+| opcode | 向き | 内容 |
+|---|---|---|
+| `0x01` PAIR_REQUEST | Phone → PC (Write) | `[1..64]` スマホの公開鍵 / `[65..]` 端末名 (UTF-8, 任意) |
+| `0x02` PAIR_RESPONSE | PC → Phone (Notify) | `[1]` status / `[2..17]` デバイスID (status=OK のときのみ) |
+
+status: `0x00` OK / `0x01` PCがペアリング画面を開いていない / `0x02` 要求が不正。
+
+- **デバイスIDはPCが採番してPAIR_RESPONSEで返す。** Phase 5c の HELLO でスマホが
+  これを名乗り、PCはどの `PairingKey` で検証するかを引く。
+- **PAIR_REQUEST の端末名は、この時点では未認証。** PC側の登録名の初期値にするだけで、
+  ユーザーが確認コードの画面で書き換えられる。
+- **ペアリング要求を受け付けるのは `AddDevice` を開いている間だけ。** それ以外は
+  `0x01` を返して拒否する。総当たりでペアリングを仕掛けられないようにするための線引き。
+- Auth の応答Notifyは、Writeの deferral を閉じてから出す。書き込みの処理中に
+  同じcharacteristicへ通知を投げると、Windowsのスタック内で待ち合わせる恐れがある。
+- 確認コードでユーザーが「一致しない」を選んだ場合、鍵ペアごと作り直してやり直す。
+
 ### 接続のたびのセッション確立（Auth Characteristic上）
 `PairingKey` を長期鍵として、接続のたびに新しいセッション鍵を作る。
 長期鍵そのものは絶対に線に流さない。
@@ -298,7 +325,7 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 | `MainWindow.xaml(.cs)` | 維持しつつ整理。デバイス選択が機能していない・ダミー`"Sample"`追加・`Window_KeyDown`のデバッグ残骸を除去。`ButtonCountX/Y` 定数をやめてグリッドを動的生成に |
 | `Behaviours/*` | データ/UI分離のうえ再構成。`InputHotKey`の連打タイマーとキー合成ロジックは流用 |
 | `DeviceProperty.cs` | 永続化モデルとして再定義。`PubKeyXML`/`PrivateKeyXML` を削除し、固定長配列 `[6,20]` を可変長リスト+グリッドサイズへ |
-| `AddDevice.xaml(.cs)` | 作り直し。QRの中身をECDH公開鍵に変え、6桁確認コードの表示を追加 |
+| `AddDevice.xaml(.cs)` | ✅ Phase 5b で作り直し済み。QRの中身をECDH公開鍵+BLEアドレスに変え、6桁確認コードの表示を追加 |
 | `Networking/*` | **全削除**し、`Ble/` として作り直し |
 | `Phone/BLEServer.cs`, `Phone/Client.cs` | **削除** |
 | `Phone/MainPage.xaml.cs` | ボタン押下→BLE送信を新規実装。TCP関連とコメントアウトの塊を除去 |
@@ -383,6 +410,15 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
   QRによるECDHペアリング → `PairingKey` の保存 → セッション確立 → AES-GCMでControl/Stateを保護。
   `AddDevice` UIの作り直し、デバイス一覧・選択の修正。
   Phase 2〜3で平文のまま通しておいた経路に、ここでセキュアチャネルを差し込む形にする。
+  - **5a — 暗号プリミティブ** ✅ 完了。実機で `AesGcm` が使えることを確認 (上記)。
+  - **5b — ペアリング** ✅ 完了。QR (公開鍵 + BLEアドレス) → Auth `0x01`/`0x02` →
+    双方で `PairingKey` 導出 → 6桁コードの目視確認 → PC は config.json、
+    スマホは `SecureStorage` へ保存。QRのアドレスを使ったアドレス直結も併せて入れた
+    (失敗したら従来のスキャンに落ちる)。
+  - **5c — セッション確立** HELLO / CHALLENGE / CONFIRM / ACCEPT。
+    CONFIRM の検証が通るまで Control を受け付けない。
+  - **5d — Control / State の暗号化** AES-GCM + カウンタでリプレイ拒否。
+  - **5e — 複数PCの登録とデバイス一覧UI** 今はスマホ側が1台だけ覚える。
 - **Phase 6 — レイアウト同期・グリッドサイズ可変・スライダー**
   State CharacteristicでPC→スマホへグリッドサイズ・ボタン名・スライダー定義を配信。
   プロファイル切り替えの双方向同期。PC側に構成の変更UIを付ける。
@@ -395,8 +431,6 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 - **Phase 9 — iOS動作確認**
 
 ## 未決事項
-- ペアリングのOOB確認をQR主体にするか、6桁コード確認のみにするか。
-  QRを主・6桁をフォールバックとする前提で書いているが、カメラ依存を嫌うなら6桁のみでも成立する。
 - **スライダーの割り当て先 (Phase 6 で確定)**
   - 絶対値: 音量が第一候補。他にマイク感度・輝度など
   - 相対値: スクロール、タイムライン移動、Undo/Redo 連打、ブラシサイズなど

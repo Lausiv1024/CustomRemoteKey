@@ -22,16 +22,48 @@ namespace CustomRemoteKey.Ble
     }
 
     /// <summary>
+    /// ペアリング要求に対する PC 側の判断。
+    /// </summary>
+    internal readonly struct PairingResult
+    {
+        public byte Status { get; }
+        public Guid DeviceId { get; }
+
+        PairingResult(byte status, Guid deviceId)
+        {
+            Status = status;
+            DeviceId = deviceId;
+        }
+
+        public static PairingResult Accept(Guid deviceId) => new PairingResult(CrkProtocol.PairOk, deviceId);
+        public static PairingResult Reject(byte status) => new PairingResult(status, Guid.Empty);
+    }
+
+    /// <summary>
     /// BLE の Peripheral (GATT サーバ)。スマホ (Central) からの接続を受ける。
     ///
     /// Phase 2a/2b のスパイクで検証した内容を本体に移植したもの。
-    /// 認証・暗号化はまだ無い (Phase 5 で入れる)。
+    /// Auth では Phase 5b のペアリングを扱う。
+    /// セッション確立 (5c) と Control/State の暗号化 (5d) はまだ。
     /// </summary>
     internal sealed class BlePeripheral
     {
         GattServiceProvider _provider;
         GattLocalCharacteristic _state;
+        GattLocalCharacteristic _auth;
         byte[] _infoPayload;
+
+        /// <summary>
+        /// ペアリング画面が開いている間だけ設定される。受け取ったスマホの公開鍵を渡し、
+        /// 戻り値をそのまま PAIR_RESPONSE の status として返す。
+        /// null のときはペアリング要求を拒否する。
+        /// </summary>
+        Func<byte[], string, PairingResult> _pairingHandler;
+
+        /// <summary>この PC の BLE アドレス。ペアリング QR に載せる。</summary>
+        public ulong BluetoothAddress { get; private set; }
+
+        public bool IsPairing => _pairingHandler != null;
 
         public event EventHandler<ButtonEventArgs> ButtonEvent;
         public event EventHandler<int> ProfileChangeRequested;
@@ -81,6 +113,7 @@ namespace CustomRemoteKey.Ble
                 Report("このアダプタは Peripheral ロールに対応していません。");
                 return false;
             }
+            BluetoothAddress = adapter.BluetoothAddress;
 
             var createResult = await GattServiceProvider.CreateAsync(CrkProtocol.ServiceUuid);
             if (createResult.Error != BluetoothError.Success)
@@ -137,9 +170,9 @@ namespace CustomRemoteKey.Ble
 
         async Task CreateCharacteristicsAsync(byte[] infoPayload)
         {
-            //TODO Phase 5: Auth でアプリ層のペアリング / セッション確立を行う。
-            //              それまでは受け取った内容をログに出すだけ。
-            var auth = await AddCharacteristicAsync(CrkProtocol.AuthUuid, "Auth",
+            //TODO Phase 5c: セッション確立 (HELLO / CHALLENGE / CONFIRM / ACCEPT) を
+            //               ここに足す。現状はペアリング要求だけを扱う。
+            _auth = await AddCharacteristicAsync(CrkProtocol.AuthUuid, "Auth",
                 new GattLocalCharacteristicParameters
                 {
                     CharacteristicProperties = GattCharacteristicProperties.Write | GattCharacteristicProperties.Notify,
@@ -147,7 +180,7 @@ namespace CustomRemoteKey.Ble
                     ReadProtectionLevel = GattProtectionLevel.Plain,
                     UserDescription = "Auth",
                 });
-            auth.WriteRequested += OnAuthWriteRequested;
+            _auth.WriteRequested += OnAuthWriteRequested;
 
             var control = await AddCharacteristicAsync(CrkProtocol.ControlUuid, "Control",
                 new GattLocalCharacteristicParameters
@@ -214,25 +247,128 @@ namespace CustomRemoteKey.Ble
             }
         }
 
+        /// <summary>
+        /// ペアリングの受け入れを開始する。ペアリング画面が開いている間だけ有効。
+        /// ハンドラは (スマホの公開鍵, スマホが名乗った端末名) を受け取り、
+        /// 受理するかどうかと採番したデバイスIDを返す。
+        /// </summary>
+        public void BeginPairing(Func<byte[], string, PairingResult> handler)
+        {
+            _pairingHandler = handler;
+            Report("ペアリングの受け入れを開始しました。");
+        }
+
+        public void EndPairing()
+        {
+            if (_pairingHandler == null) return;
+            _pairingHandler = null;
+            Report("ペアリングの受け入れを終了しました。");
+        }
+
         async void OnAuthWriteRequested(GattLocalCharacteristic sender, GattWriteRequestedEventArgs args)
         {
+            byte[] data = null;
+
+            // 応答の Notify は deferral を閉じてから出す。書き込みの処理中に
+            // 同じ characteristic へ通知を投げると、スタックの中で待ち合わせる恐れがある。
             var deferral = args.GetDeferral();
             try
             {
                 var request = await args.GetRequestAsync();
-                var data = ToBytes(request.Value);
-                Report(string.Format("Auth 受信: {0} バイト", data.Length));
+                data = ToBytes(request.Value);
 
                 if (request.Option == GattWriteOption.WriteWithResponse)
                     request.Respond();
             }
             catch (Exception ex)
             {
-                Report("Auth の処理で例外: " + ex.Message);
+                Report("Auth の受信で例外: " + ex.Message);
             }
             finally
             {
                 deferral.Complete();
+            }
+
+            if (data == null || data.Length < 1)
+            {
+                Report("Auth の内容が空です。");
+                return;
+            }
+
+            try
+            {
+                switch (data[0])
+                {
+                    case CrkProtocol.OpPairRequest:
+                        await HandlePairRequestAsync(data);
+                        break;
+                    default:
+                        Report(string.Format("未対応の Auth opcode: 0x{0:X2}", data[0]));
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Report("Auth の処理で例外: " + ex.Message);
+            }
+        }
+
+        async Task HandlePairRequestAsync(byte[] data)
+        {
+            var handler = _pairingHandler;
+            if (handler == null)
+            {
+                // ペアリング画面を開いていないときの要求は受け付けない。
+                // 総当たりでペアリングを仕掛けられないようにするための線引き。
+                Report("ペアリング画面が開いていないため、ペアリング要求を拒否しました。");
+                await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairNotPairing));
+                return;
+            }
+
+            if (data.Length < CrkProtocol.PairRequestMinLength)
+            {
+                Report(string.Format("ペアリング要求が短すぎます ({0} バイト)。", data.Length));
+                await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairBadRequest));
+                return;
+            }
+
+            var publicKey = new byte[CrkProtocol.PublicKeySize];
+            Array.Copy(data, 1, publicKey, 0, publicKey.Length);
+
+            int nameLength = data.Length - CrkProtocol.PairRequestMinLength;
+            string deviceName = nameLength > 0
+                ? System.Text.Encoding.UTF8.GetString(data, CrkProtocol.PairRequestMinLength, nameLength)
+                : null;
+
+            Report(string.Format("ペアリング要求を受信しました。端末名: {0}", deviceName ?? "(なし)"));
+
+            PairingResult result;
+            try
+            {
+                result = handler(publicKey, deviceName);
+            }
+            catch (Exception ex)
+            {
+                Report("ペアリングの処理で例外: " + ex.Message);
+                result = PairingResult.Reject(CrkProtocol.PairBadRequest);
+            }
+
+            await NotifyAuthAsync(result.Status == CrkProtocol.PairOk
+                ? CrkProtocol.PairResponse(result.Status, result.DeviceId)
+                : CrkProtocol.PairResponse(result.Status));
+        }
+
+        public async Task NotifyAuthAsync(byte[] payload)
+        {
+            if (!IsRunning || _auth == null) return;
+
+            try
+            {
+                await _auth.NotifyValueAsync(ToBuffer(payload));
+            }
+            catch (Exception ex)
+            {
+                Report("Auth の通知に失敗: " + ex.Message);
             }
         }
 
@@ -310,6 +446,8 @@ namespace CustomRemoteKey.Ble
             {
                 _provider = null;
                 _state = null;
+                _auth = null;
+                _pairingHandler = null;
                 IsRunning = false;
             }
         }

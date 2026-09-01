@@ -15,6 +15,49 @@ internal static class CrkProtocol
     /// <summary>要求する MTU。既定の 23 では State のラベル送信に足りない。</summary>
     public const int DesiredMtu = 247;
 
+    // Auth opcode (Central <-> Peripheral)
+
+    /// <summary>
+    /// ペアリング要求 (Phone -> PC, Write)。
+    ///   [0] opcode / [1..64] スマホの ECDH 公開鍵 (X||Y) / [65..] 端末名 (UTF-8, 任意)
+    /// </summary>
+    public const byte OpPairRequest = 0x01;
+
+    /// <summary>ペアリング応答 (PC -> Phone, Notify)。[0] opcode / [1] status</summary>
+    public const byte OpPairResponse = 0x02;
+
+    public const byte PairOk = 0x00;
+    public const byte PairNotPairing = 0x01;
+    public const byte PairBadRequest = 0x02;
+
+    public const int PublicKeySize = 64;
+
+    /// <summary>端末名の最大バイト数。MTU 交渉に失敗しても収まるよう控えめにする。</summary>
+    public const int MaxDeviceNameBytes = 48;
+
+    public static byte[] PairRequest(byte[] publicKey, string deviceName)
+    {
+        byte[] name = EncodeUtf8(deviceName, MaxDeviceNameBytes);
+        var payload = new byte[1 + publicKey.Length + name.Length];
+        payload[0] = OpPairRequest;
+        publicKey.CopyTo(payload, 1);
+        name.CopyTo(payload, 1 + publicKey.Length);
+        return payload;
+    }
+
+    static byte[] EncodeUtf8(string text, int maxBytes)
+    {
+        if (string.IsNullOrEmpty(text)) return [];
+
+        var encoding = System.Text.Encoding.UTF8;
+        if (encoding.GetByteCount(text) <= maxBytes) return encoding.GetBytes(text);
+
+        // マルチバイト文字の途中で切らない
+        int chars = text.Length;
+        while (chars > 0 && encoding.GetByteCount(text[..chars]) > maxBytes) chars--;
+        return encoding.GetBytes(text[..chars]);
+    }
+
     // Control opcode (Central -> Peripheral)
     public const byte OpButton = 0x01;
     public const byte OpProfile = 0x02;

@@ -1,8 +1,16 @@
-﻿using CommunityToolkit.Maui.Alerts;
+using CommunityToolkit.Maui.Alerts;
 using CommunityToolkit.Maui.Core;
+using Phone.Ble;
+using Phone.Ble.Security;
 
 namespace Phone;
 
+/// <summary>
+/// アプリ層ペアリングのスマホ側 UI (Goal.md「初回ペアリング」)。
+///
+/// QR は中間者攻撃を防ぐための帯域外チャネルとして使う。QR には PC の
+/// エフェメラル ECDH 公開鍵と BLE アドレスが入っている。
+/// </summary>
 public partial class QRReading : ContentPage
 {
     bool scanned = false;
@@ -41,9 +49,7 @@ public partial class QRReading : ContentPage
             {
                 await MakeToast(scannedText);
                 await Task.Delay(1000);
-                scanned = false;
-                Camera.BarCodeDetectionEnabled = true;
-                await Camera.StartCameraAsync();
+                await ResumeScanningAsync();
             });
             if (scannedText.IndexOf("http://") == 0 || scannedText.IndexOf("https://") == 0)
             {
@@ -53,17 +59,126 @@ public partial class QRReading : ContentPage
             return;
         }
 
-        //TODO Phase 5: ここでアプリ層ペアリングを行う。
-        //   1. QR から PC のエフェメラル ECDH 公開鍵を取り出す
-        //   2. 自分の ECDH 鍵ペアを生成し、Auth Characteristic へ公開鍵を書き込む
-        //   3. 共有秘密から PairingKey を導出し SecureStorage へ保存する
-        //   4. 6桁の確認コードを表示してユーザーに一致を確認させる
-        // 旧実装 (IP一覧の解析 + RSA で AES 鍵を暗号化 + TCP 接続) は Phase 0 で削除済み。
-        MainThread.BeginInvokeOnMainThread(async () =>
+        MainThread.BeginInvokeOnMainThread(async () => await RunPairingAsync(scannedText));
+    }
+
+    async Task RunPairingAsync(string qrText)
+    {
+        Processing.IsRunning = true;
+        try
         {
-            await MakeToast("ペアリングは未実装です (Phase 5)");
+            if (!PairingQr.TryParse(qrText, out var pcPublicKey, out var bleAddress, out var parseError))
+            {
+                await FailAsync(parseError);
+                return;
+            }
+
+            var ble = MainPage.Instance?.Ble;
+            if (ble is null)
+            {
+                await FailAsync("BLE が初期化されていません。アプリを起動し直してください。");
+                return;
+            }
+
+            if (!await BlePermissions.RequestAsync())
+            {
+                await FailAsync("BLE の権限が許可されませんでした。");
+                return;
+            }
+
+            Status.Text = $"PC に接続しています ({PairingQr.ToDisplay(bleAddress)})...";
+            if (!await ble.ConnectAsync(bleAddress))
+            {
+                await FailAsync("PC に接続できませんでした。PC 側でアプリが起動しているか確認してください。");
+                return;
+            }
+
+            Status.Text = "ペアリング要求を送信しています...";
+            var result = await ble.PairAsync(pcPublicKey, DeviceInfo.Current.Model);
+            if (!result.Success)
+            {
+                await ble.DisconnectAsync();
+                await FailAsync(result.Error);
+                return;
+            }
+
+            // ここが中間者への最後の砦。QR を読ませている時点で本来は排除できているが、
+            // QR を使わない経路を将来足すことも考えて常に確認させる。
+            Processing.IsRunning = false;
+            Status.Text = "";
+            bool matched = await DisplayAlertAsync(
+                "確認コード",
+                $"PC の画面に出ている6桁のコードと一致していますか？\n\n{result.ConfirmCode}",
+                "一致する", "一致しない");
+
+            if (!matched)
+            {
+                await ble.DisconnectAsync();
+                await FailAsync("コードが一致しないため中止しました。もう一度やり直してください。");
+                return;
+            }
+
+            var paired = new PairedPc
+            {
+                DeviceId = result.DeviceId,
+                Name = ble.PcName ?? "PC",
+                BleAddress = bleAddress,
+                PairingKey = result.PairingKey,
+            };
+
+            if (!await PairingStore.SaveAsync(paired))
+            {
+                await ble.DisconnectAsync();
+                await FailAsync("ペアリング情報を安全に保存できませんでした。");
+                return;
+            }
+
+            await MakeToast("ペアリングが完了しました。");
             await Navigation.PopAsync();
-        });
+        }
+        catch (Exception ex)
+        {
+            await FailAsync($"ペアリングに失敗しました: {ex.Message}");
+        }
+        finally
+        {
+            Processing.IsRunning = false;
+        }
+    }
+
+    /// <summary>失敗を伝えてスキャンに戻す。読み直せば何度でもやり直せる。</summary>
+    async Task FailAsync(string message)
+    {
+        Processing.IsRunning = false;
+        Status.Text = message;
+
+        // ここで例外を漏らすと呼び出し元の catch が再び FailAsync を呼びかねないので、
+        // 失敗の通知だけは何があっても投げない。
+        try
+        {
+            await MakeToast(message);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("トーストの表示に失敗: {0}", ex.Message);
+        }
+
+        await ResumeScanningAsync();
+    }
+
+    async Task ResumeScanningAsync()
+    {
+        try
+        {
+            scanned = false;
+            Camera.BarCodeDetectionEnabled = true;
+            await Camera.StartCameraAsync();
+        }
+        catch (Exception ex)
+        {
+            // ページを離れる途中などでカメラを開き直せないことがある
+            Console.WriteLine("カメラの再開に失敗: {0}", ex.Message);
+        }
     }
 
     private async Task MakeToast(string message)

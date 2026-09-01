@@ -1,4 +1,4 @@
-using CustomRemoteKey.Behaviours;
+﻿using CustomRemoteKey.Behaviours;
 using System;
 using System.Collections.Generic;
 
@@ -23,8 +23,9 @@ namespace CustomRemoteKey.Model
         public string Name { get; set; } = "";
         public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;
 
-        //TODO Phase 5: ペアリングで埋める。BleAddress は QR に載せてスキャンを不要にするため、
-        //              PairingKey はセッション鍵の導出元 (Base64) として保存する。
+        // Phase 5b のペアリングで埋まる。BleAddress はスキャンを不要にするため、
+        // PairingKey (Base64) は Phase 5c のセッション鍵の導出元として使う。
+        // 未ペアリングのデバイスでは両方 null。
         public string BleAddress { get; set; }
         public string PairingKey { get; set; }
 

@@ -1,15 +1,29 @@
-﻿using Plugin.BLE;
+﻿using Phone.Ble.Security;
+using Plugin.BLE;
 using Plugin.BLE.Abstractions;
 using Plugin.BLE.Abstractions.Contracts;
 using Plugin.BLE.Abstractions.EventArgs;
 
 namespace Phone.Ble;
 
+/// <summary>ペアリングの結果。失敗理由はそのままユーザーに見せる。</summary>
+internal sealed class PairingOutcome
+{
+    public bool Success { get; init; }
+    public string Error { get; init; }
+    public Guid DeviceId { get; init; }
+    public byte[] PairingKey { get; init; }
+    public string ConfirmCode { get; init; }
+
+    public static PairingOutcome Fail(string error) => new() { Success = false, Error = error };
+}
+
 /// <summary>
 /// Phase 2b の疎通用 Central 実装。
 ///
 /// PC (Peripheral) の GATT サーバに接続し、Control へボタンイベントを書き、
-/// State の通知を受け取る。認証・暗号化は無し（Phase 5 で入れる）。
+/// State の通知を受け取る。Auth では Phase 5b のペアリングを扱う。
+/// セッション確立 (5c) と Control/State の暗号化 (5d) はまだ。
 /// </summary>
 internal sealed class BleCentral
 {
@@ -42,11 +56,18 @@ internal sealed class BleCentral
     System.Threading.Timer _keepalive;
     System.Threading.Timer _heartbeat;
     ICharacteristic _info;
+    ICharacteristic _auth;
+
+    /// <summary>Auth の応答を 1 通だけ待つための受け皿。</summary>
+    TaskCompletionSource<byte[]> _authWaiter;
 
     public event Action<string> Log;
     public event Action<byte[]> StateReceived;
 
     public bool IsConnected => _device is { State: DeviceState.Connected } && _control is not null;
+
+    /// <summary>接続時に Info から読んだ PC 名。ペアリングの登録名に使う。</summary>
+    public string PcName { get; private set; }
 
     public BleCentral()
     {
@@ -69,7 +90,15 @@ internal sealed class BleCentral
         Log?.Invoke(message);
     }
 
-    public async Task<bool> ConnectAsync(CancellationToken ct = default)
+    /// <summary>
+    /// PC に接続する。
+    /// </summary>
+    /// <param name="bleAddress">
+    /// 16進12桁の BLE アドレス。ペアリング QR から得たものを渡すとスキャンを飛ばして直結する。
+    /// Windows はアドバタイズにカスタムサービスの UUID を載せないため、スキャン経路は
+    /// 「片っ端から繋いでサービスを確認する」しかなく遅い。分かっているなら直結が確実。
+    /// </param>
+    public async Task<bool> ConnectAsync(string bleAddress = null, CancellationToken ct = default)
     {
         if (IsConnected) return true;
 
@@ -84,7 +113,7 @@ internal sealed class BleCentral
             return false;
         }
 
-        var device = await ScanForServerAsync(ct);
+        var device = await TryGetKnownDeviceAsync(bleAddress, ct) ?? await ScanForServerAsync(ct);
         if (device is null) return false;
 
         // PC 側アプリが再起動すると GATT のハンドルが変わる。Android は古いハンドルを
@@ -111,6 +140,36 @@ internal sealed class BleCentral
         try { await _adapter.DisconnectDeviceAsync(device); } catch { }
         Cleanup();
         return false;
+    }
+
+    /// <summary>
+    /// BLE アドレスから直接繋ぐ。失敗しても null を返すだけで、呼び出し側はスキャンに落ちる。
+    /// </summary>
+    async Task<IDevice> TryGetKnownDeviceAsync(string bleAddress, CancellationToken ct)
+    {
+        var deviceId = PairingQr.ToDeviceId(bleAddress);
+        if (deviceId is null) return null;
+
+        try
+        {
+            Report($"アドレス直結を試します: {PairingQr.ToDisplay(bleAddress)}");
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+
+            var device = await _adapter.ConnectToKnownDeviceAsync(
+                deviceId.Value,
+                new ConnectParameters(false, true, ConnectionParameterSet.Balanced, true),
+                timeout.Token);
+
+            Report("アドレス直結に成功しました。");
+            return device;
+        }
+        catch (Exception ex)
+        {
+            Report($"アドレス直結に失敗: {ex.Message}。スキャンに切り替えます。");
+            return null;
+        }
     }
 
     async Task<bool> TryEstablishAsync(IDevice device, CancellationToken ct)
@@ -158,6 +217,19 @@ internal sealed class BleCentral
 
             _state.ValueUpdated += OnStateUpdated;
             await _state.StartUpdatesAsync(ct);
+
+            // Auth はペアリング (Phase 5b) とセッション確立 (Phase 5c) で使う。
+            // 無くても操作自体はできるので、見つからなくても接続は続ける。
+            _auth = await service.GetCharacteristicAsync(CrkProtocol.AuthUuid);
+            if (_auth is not null)
+            {
+                _auth.ValueUpdated += OnAuthUpdated;
+                await _auth.StartUpdatesAsync(ct);
+            }
+            else
+            {
+                Report("Auth の characteristic が見つかりません (ペアリングはできません)。");
+            }
 
             // 実際に応答が返るか確かめる。GATT キャッシュが古いと、接続もサービス取得も
             // 成功しているように見えて読み書きだけが通らない。ここで弾く。
@@ -412,6 +484,7 @@ internal sealed class BleCentral
                 ? System.Text.Encoding.UTF8.GetString(data, nameOffset, data.Length - nameOffset)
                 : "(不明)";
 
+            PcName = pcName;
             Report($"Info: version={data[0]} profiles={profiles} pc={pcName}");
             for (int i = 0; i < profiles && 2 + i * 2 + 1 < data.Length; i++)
                 Report($"  profile{i}: {data[2 + i * 2]}x{data[2 + i * 2 + 1]}");
@@ -448,6 +521,94 @@ internal sealed class BleCentral
         }
 #endif
     }
+
+    void OnAuthUpdated(object sender, CharacteristicUpdatedEventArgs e)
+    {
+        var data = e.Characteristic.Value;
+        if (data is null || data.Length == 0) return;
+
+        Report($"Auth 受信: {Convert.ToHexString(data)}");
+        Interlocked.Exchange(ref _authWaiter, null)?.TrySetResult(data);
+    }
+
+    /// <summary>
+    /// アプリ層ペアリングを行う (Goal.md「初回ペアリング」の手順 2〜3)。
+    ///
+    /// QR から得た PC の公開鍵と、その場で作ったエフェメラル鍵で共有秘密を計算し、
+    /// PairingKey と 6 桁の確認コードを導出する。保存は呼び出し側が
+    /// ユーザーの目視確認を取ってから行う。
+    /// </summary>
+    public async Task<PairingOutcome> PairAsync(byte[] pcPublicKey, string deviceName, CancellationToken ct = default)
+    {
+        if (_auth is null)
+            return PairingOutcome.Fail("Auth の characteristic が見つかりません。PC 側のアプリを起動し直してください。");
+
+        using var ecdh = CrkCrypto.CreateEphemeralKey();
+        byte[] phonePublicKey = CrkCrypto.ExportPublicKey(ecdh);
+
+        var waiter = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _authWaiter, waiter);
+
+        byte[] response;
+        try
+        {
+            // ペアリングは取りこぼすと詰まるので、ACK を待つ書き込みにする
+            _auth.WriteType = CharacteristicWriteType.Default;
+            await _auth.WriteAsync(CrkProtocol.PairRequest(phonePublicKey, deviceName), ct);
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            response = await waiter.Task.WaitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return PairingOutcome.Fail("PC から応答がありません。PC 側で「デバイスの追加」の画面が開いているか確認してください。");
+        }
+        catch (Exception ex)
+        {
+            return PairingOutcome.Fail($"ペアリング要求の送信に失敗しました: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _authWaiter, null, waiter);
+        }
+
+        if (response.Length < 2 || response[0] != CrkProtocol.OpPairResponse)
+            return PairingOutcome.Fail("PC の応答が不正です。");
+
+        if (response[1] != CrkProtocol.PairOk)
+            return PairingOutcome.Fail(DescribePairStatus(response[1]));
+
+        if (response.Length < 2 + 16)
+            return PairingOutcome.Fail("PC の応答にデバイスIDが含まれていません。");
+
+        try
+        {
+            using var peer = CrkCrypto.ImportPublicKey(pcPublicKey);
+            byte[] pairingKey = CrkCrypto.DerivePairingKey(ecdh, peer, pcPublicKey, phonePublicKey);
+
+            return new PairingOutcome
+            {
+                Success = true,
+                DeviceId = new Guid(response[2..18]),
+                PairingKey = pairingKey,
+                ConfirmCode = CrkCrypto.DeriveConfirmCode(pairingKey),
+            };
+        }
+        catch (Exception ex)
+        {
+            return PairingOutcome.Fail($"鍵の導出に失敗しました: {ex.Message}");
+        }
+    }
+
+    static string DescribePairStatus(byte status) => status switch
+    {
+        CrkProtocol.PairNotPairing =>
+            "PC がペアリングを受け付けていません。PC 側で「デバイスの追加」を開いてから読み取ってください。",
+        CrkProtocol.PairBadRequest =>
+            "PC がペアリング要求を受け付けませんでした。QR を読み直してください。",
+        _ => $"PC がペアリングを拒否しました (status=0x{status:X2})。",
+    };
 
     void OnStateUpdated(object sender, CharacteristicUpdatedEventArgs e)
     {
@@ -580,9 +741,16 @@ internal sealed class BleCentral
 
         if (_state is not null)
             _state.ValueUpdated -= OnStateUpdated;
+        if (_auth is not null)
+            _auth.ValueUpdated -= OnAuthUpdated;
+
+        // ペアリング待ちのまま切れたら、待っている側を止める
+        Interlocked.Exchange(ref _authWaiter, null)?.TrySetCanceled();
+
         _state = null;
         _control = null;
         _info = null;
+        _auth = null;
         _device = null;
 
         // UI を未接続に戻す。異常切断でもここを必ず通る。

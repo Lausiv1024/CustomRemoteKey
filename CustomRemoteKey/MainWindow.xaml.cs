@@ -23,6 +23,9 @@ namespace CustomRemoteKey
 
         readonly BlePeripheral ble = new BlePeripheral();
 
+        /// <summary>ペアリング画面 (AddDevice) から使う。</summary>
+        internal BlePeripheral Ble => ble;
+
         AppConfig config;
         DeviceConfig currentDevice;
         int currentProfileMode = 0;
@@ -144,11 +147,16 @@ namespace CustomRemoteKey
 
         void BuildDeviceMenu()
         {
-            SelectDevice.ContextMenu = new ContextMenu();
-            SelectDevice.Click += (s, e) => SelectDevice.ContextMenu.IsOpen = true;
+            // ペアリング後にも組み直すので、Click の購読は初回だけ行う
+            if (SelectDevice.ContextMenu == null)
+            {
+                SelectDevice.ContextMenu = new ContextMenu();
+                SelectDevice.Click += (s, e) => SelectDevice.ContextMenu.IsOpen = true;
+            }
+            SelectDevice.ContextMenu.Items.Clear();
 
             var add = new MenuItem { Header = "デバイスの追加" };
-            add.Click += (s, e) => new AddDevice().ShowDialog();
+            add.Click += (s, e) => new AddDevice { Owner = this }.ShowDialog();
             SelectDevice.ContextMenu.Items.Add(add);
             SelectDevice.ContextMenu.Items.Add(new Separator());
 
@@ -161,6 +169,38 @@ namespace CustomRemoteKey
             var item = new MenuItem { Header = device.Name };
             item.Click += (s, e) => SwitchDevice(device);
             SelectDevice.ContextMenu.Items.Add(item);
+        }
+
+        /// <summary>
+        /// ペアリングが成立したデバイスを設定に取り込む。AddDevice から呼ばれる。
+        ///
+        /// 初回起動時に置かれる未ペアリングのプレースホルダが 1 台だけ残っている場合は、
+        /// 新しく足さずにそれを昇格させる。別デバイスとして足してしまうと、
+        /// ペアリング前に設定したボタンが行き場を失うため。
+        /// </summary>
+        internal void RegisterPairedDevice(Guid id, string name, string bleAddress, string pairingKey)
+        {
+            var target = config.Devices.Count == 1 && string.IsNullOrEmpty(config.Devices[0].PairingKey)
+                ? config.Devices[0]
+                : null;
+
+            if (target == null)
+            {
+                target = DeviceConfig.CreateDefault(name);
+                config.Devices.Add(target);
+            }
+
+            target.Id = id;
+            target.Name = name;
+            target.BleAddress = bleAddress;
+            target.PairingKey = pairingKey;
+
+            BuildDeviceMenu();
+            SwitchDevice(target);
+
+            // ペアリング結果は失いたくないので、デバウンスを待たずに書き込む
+            saveDebounce.Stop();
+            SaveConfig();
         }
 
         void SwitchDevice(DeviceConfig device)

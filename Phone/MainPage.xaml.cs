@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using Phone.Ble;
+using Phone.Ble.Security;
 
 namespace Phone
 {
@@ -18,6 +19,12 @@ namespace Phone
 
         readonly BleCentral _ble = new();
         readonly List<string> _logLines = new();
+
+        /// <summary>ペアリング画面 (QRReading) から使う。</summary>
+        internal BleCentral Ble => _ble;
+
+        // ペアリング済みの PC。BLE アドレスが分かるとスキャンを飛ばして直結できる。
+        PairedPc _pairedPc;
 
         // PC から届いたボタンラベル。プロファイルを切り替えても正しく出せるよう保持する。
         readonly Dictionary<(int Profile, int ButtonId), string> _labels = new();
@@ -151,7 +158,13 @@ namespace Phone
 
         void UpdateConnectionState()
         {
-            ConnectionState.Text = _ble.IsConnected ? "接続済み" : "未接続";
+            if (_ble.IsConnected)
+                ConnectionState.Text = "接続済み";
+            else if (_pairedPc is null)
+                ConnectionState.Text = "未接続 (未ペアリング)";
+            else
+                ConnectionState.Text = $"未接続 ({_pairedPc.Name})";
+
             ConnectButton.Text = _ble.IsConnected ? "切断" : "接続";
         }
 
@@ -171,7 +184,7 @@ namespace Phone
                         AppendLog("BLE の権限が許可されませんでした。");
                         return;
                     }
-                    await _ble.ConnectAsync();
+                    await _ble.ConnectAsync(_pairedPc?.BleAddress);
                 }
             }
             finally
@@ -229,9 +242,13 @@ namespace Phone
             Debug.WriteLine("Disappearing");
         }
 
-        private void ContentPage_Appearing(object sender, EventArgs e)
+        private async void ContentPage_Appearing(object sender, EventArgs e)
         {
             DeviceDisplay.Current.KeepScreenOn = true;
+            UpdateConnectionState();
+
+            // ペアリング画面から戻ってきた直後も拾えるよう、表示のたびに読み直す
+            _pairedPc = await PairingStore.LoadAsync();
             UpdateConnectionState();
         }
 

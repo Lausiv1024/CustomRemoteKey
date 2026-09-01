@@ -8,7 +8,10 @@
         <Grid>
             <VerticalStackLayout
             Spacing="25" Padding="30,0" VerticalOptions="Center">
+                <Label Text="PC の「デバイスの追加」に表示された QR を読み取ってください。"
+                       LineBreakMode="WordWrap" HorizontalTextAlignment="Center"/>
                 <ActivityIndicator x:Name="Processing" IsRunning="False"/>
+                <Label x:Name="Status" LineBreakMode="WordWrap" HorizontalTextAlignment="Center" FontSize="13"/>
                 <cv:CameraView x:Name="Camera" WidthRequest="400" HeightRequest="400" CamerasLoaded="Camera_CamerasLoaded" BarCodeDetectionEnabled="True"
                            BarcodeDetected="Camera_BarcodeDetected">
                 </cv:CameraView>

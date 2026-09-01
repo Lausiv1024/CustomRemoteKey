@@ -14,7 +14,53 @@ namespace CustomRemoteKey.Ble
         public static readonly Guid StateUuid = new Guid("efb7067d-ae62-4585-a95d-4df358b5510a");
         public static readonly Guid InfoUuid = new Guid("49f804bc-a591-4948-b0c5-803fa120a807");
 
+        // ------------------------------------------------------------------
+        // Auth opcode (Central <-> Peripheral)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// ペアリング要求 (Phone -> PC, Write)。
+        ///   [0] opcode / [1..64] スマホの ECDH 公開鍵 (X||Y) / [65..] 端末名 (UTF-8, 任意)
+        ///
+        /// 端末名は PC 側の登録名の初期値にするだけのもので、この時点では未認証。
+        /// ユーザーが確認コードを照合する画面で書き換えられる。
+        /// </summary>
+        public const byte OpPairRequest = 0x01;
+
+        /// <summary>
+        /// ペアリング応答 (PC -> Phone, Notify)。
+        ///   [0] opcode / [1] status / [2..17] デバイスID (status が PairOk のときのみ)
+        ///
+        /// デバイスIDは PC が採番する。Phase 5c の HELLO でスマホがこれを名乗り、
+        /// PC はどの PairingKey で検証すべきかを引ける。
+        /// </summary>
+        public const byte OpPairResponse = 0x02;
+
+        // PairResponse の status
+        public const byte PairOk = 0x00;
+        public const byte PairNotPairing = 0x01;   // PC がペアリング画面を開いていない
+        public const byte PairBadRequest = 0x02;   // 長さ不足・公開鍵が曲線上にない など
+
+        /// <summary>P-256 の公開鍵を X||Y の生バイトで扱うときの長さ。</summary>
+        public const int PublicKeySize = 64;
+
+        /// <summary>ペアリング要求の最小長。opcode + 公開鍵。</summary>
+        public const int PairRequestMinLength = 1 + PublicKeySize;
+
+        public static byte[] PairResponse(byte status) => new byte[] { OpPairResponse, status };
+
+        public static byte[] PairResponse(byte status, Guid deviceId)
+        {
+            var payload = new byte[2 + 16];
+            payload[0] = OpPairResponse;
+            payload[1] = status;
+            deviceId.ToByteArray().CopyTo(payload, 2);
+            return payload;
+        }
+
+        // ------------------------------------------------------------------
         // Control opcode (Central -> Peripheral)
+        // ------------------------------------------------------------------
         public const byte OpButton = 0x01;
         public const byte OpProfile = 0x02;
         public const byte OpAnalog = 0x03;
