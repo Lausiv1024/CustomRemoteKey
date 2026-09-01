@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 namespace CustomRemoteKey.Ble
 {
@@ -18,6 +18,15 @@ namespace CustomRemoteKey.Ble
         public const byte OpButton = 0x01;
         public const byte OpProfile = 0x02;
         public const byte OpAnalog = 0x03;
+
+        /// <summary>
+        /// レイアウトの再送要求。接続直後にスマホから送られる。
+        ///
+        /// Windows の SubscribedClientsChanged は、スマホが異常終了しても 0 にならず、
+        /// 再購読でも発火しないことがある (古い購読が残る)。購読の検知に頼ると
+        /// 再接続時にレイアウトが飛ばないので、要求ベースにしている。
+        /// </summary>
+        public const byte OpRequestLayout = 0x05;
 
         // State opcode (Peripheral -> Central)
         public const byte OpLayoutBegin = 0x10;

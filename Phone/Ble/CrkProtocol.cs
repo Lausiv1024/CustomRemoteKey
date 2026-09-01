@@ -1,4 +1,4 @@
-namespace Phone.Ble;
+﻿namespace Phone.Ble;
 
 /// <summary>
 /// Goal.md で定義した BLE プロトコルの定数。
@@ -20,6 +20,9 @@ internal static class CrkProtocol
     public const byte OpProfile = 0x02;
     public const byte OpAnalog = 0x03;
 
+    /// <summary>レイアウトの再送要求。接続直後に送る。</summary>
+    public const byte OpRequestLayout = 0x05;
+
     // State opcode (Peripheral -> Central)
     public const byte OpLayoutBegin = 0x10;
     public const byte OpButtonLabel = 0x11;
@@ -30,6 +33,8 @@ internal static class CrkProtocol
     /// <summary>Control は 4 バイト固定長。opcode, profile, buttonId, state。</summary>
     public static byte[] ButtonEvent(int profile, int buttonId, bool pressed) =>
         [OpButton, (byte)profile, (byte)buttonId, pressed ? (byte)1 : (byte)0];
+
+    public static byte[] RequestLayout() => [OpRequestLayout, 0, 0, 0];
 
     public static byte[] ProfileChange(int profile) =>
         [OpProfile, (byte)profile, 0, 0];

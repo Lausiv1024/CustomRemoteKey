@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using Windows.Devices.Bluetooth;
@@ -31,6 +31,7 @@ namespace CustomRemoteKey.Ble
     {
         GattServiceProvider _provider;
         GattLocalCharacteristic _state;
+        byte[] _infoPayload;
 
         public event EventHandler<ButtonEventArgs> ButtonEvent;
         public event EventHandler<int> ProfileChangeRequested;
@@ -38,9 +39,15 @@ namespace CustomRemoteKey.Ble
 
         /// <summary>
         /// スマホが State の通知を購読したとき。
-        /// ここでレイアウト (ボタン名など) を一括送信する。
+        /// ただし Windows はスマホの異常終了を検知できず、再購読でも発火しないことが
+        /// あるため、これだけに頼ってはいけない。確実なのは <see cref="LayoutRequested"/>。
         /// </summary>
         public event EventHandler ClientSubscribed;
+
+        /// <summary>
+        /// スマホからレイアウトの再送を要求されたとき。接続確立ごとに必ず来る。
+        /// </summary>
+        public event EventHandler LayoutRequested;
 
         public bool IsRunning { get; private set; }
 
@@ -166,14 +173,18 @@ namespace CustomRemoteKey.Ble
                     ClientSubscribed?.Invoke(this, EventArgs.Empty);
             };
 
-            await AddCharacteristicAsync(CrkProtocol.InfoUuid, "Info",
+            // StaticValue は使わない。StaticValue にすると Windows の Bluetooth スタックが
+            // 代わりに応答してしまい、本体プロセスが落ちても読み取りが成功する。
+            // スマホ側はこの読み取りを生存確認に使うので、必ずアプリ自身が応答すること。
+            _infoPayload = infoPayload;
+            var info = await AddCharacteristicAsync(CrkProtocol.InfoUuid, "Info",
                 new GattLocalCharacteristicParameters
                 {
                     CharacteristicProperties = GattCharacteristicProperties.Read,
                     ReadProtectionLevel = GattProtectionLevel.Plain,
                     UserDescription = "Info",
-                    StaticValue = ToBuffer(infoPayload),
                 });
+            info.ReadRequested += OnInfoReadRequested;
         }
 
         async Task<GattLocalCharacteristic> AddCharacteristicAsync(
@@ -183,6 +194,24 @@ namespace CustomRemoteKey.Ble
             if (result.Error != BluetoothError.Success)
                 throw new InvalidOperationException(string.Format("{0} ({1}): {2}", name, uuid, result.Error));
             return result.Characteristic;
+        }
+
+        async void OnInfoReadRequested(GattLocalCharacteristic sender, GattReadRequestedEventArgs args)
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                var request = await args.GetRequestAsync();
+                request.RespondWithValue(ToBuffer(_infoPayload));
+            }
+            catch (Exception ex)
+            {
+                Report("Info の読み取りで例外: " + ex.Message);
+            }
+            finally
+            {
+                deferral.Complete();
+            }
         }
 
         async void OnAuthWriteRequested(GattLocalCharacteristic sender, GattWriteRequestedEventArgs args)
@@ -231,6 +260,10 @@ namespace CustomRemoteKey.Ble
                         break;
                     case CrkProtocol.OpProfile:
                         ProfileChangeRequested?.Invoke(this, data[1]);
+                        break;
+                    case CrkProtocol.OpRequestLayout:
+                        Report("レイアウトの再送要求を受けました。");
+                        LayoutRequested?.Invoke(this, EventArgs.Empty);
                         break;
                     default:
                         Report(string.Format("未対応の opcode: 0x{0:X2}", data[0]));

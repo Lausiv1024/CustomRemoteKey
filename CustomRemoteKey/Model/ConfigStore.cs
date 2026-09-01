@@ -24,6 +24,43 @@ namespace CustomRemoteKey.Model
 
         public static string FilePath => Path.Combine(DirectoryPath, "config.json");
 
+        static string RunningMarkerPath => Path.Combine(DirectoryPath, "running.marker");
+
+        /// <summary>
+        /// 前回が正常終了だったかを調べ、実行中マーカーを置く。
+        ///
+        /// 強制終了されると Windows は GATT の登録を1分ほど保持し、その間
+        /// スマホからはサービスが見えるのに応答が返らない状態になる。
+        /// 死んだプロセスからは後始末できないので、次回起動時に警告するしかない。
+        /// </summary>
+        public static bool MarkRunningAndCheckPreviousCrash()
+        {
+            try
+            {
+                Directory.CreateDirectory(DirectoryPath);
+                bool crashed = File.Exists(RunningMarkerPath);
+                File.WriteAllText(RunningMarkerPath, DateTime.Now.ToString("o"));
+                return crashed;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>正常終了時にマーカーを消す。</summary>
+        public static void ClearRunningMarker()
+        {
+            try
+            {
+                if (File.Exists(RunningMarkerPath)) File.Delete(RunningMarkerPath);
+            }
+            catch
+            {
+                // 消せなくても致命的ではない
+            }
+        }
+
         public static AppConfig Load()
         {
             try

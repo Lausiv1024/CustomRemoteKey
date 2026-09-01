@@ -1,4 +1,4 @@
-using CustomRemoteKey.Behaviours;
+﻿using CustomRemoteKey.Behaviours;
 using CustomRemoteKey.Behaviours.Views;
 using CustomRemoteKey.Ble;
 using CustomRemoteKey.Model;
@@ -70,6 +70,12 @@ namespace CustomRemoteKey
             this.Show();
 #endif
             Instance = this;
+
+            if (ConfigStore.MarkRunningAndCheckPreviousCrash())
+            {
+                Console.WriteLine("前回は正常に終了していません。Windows が古い BLE の登録を"
+                    + "1分ほど保持するため、スマホから繋がらない場合は少し待ってからお試しください。");
+            }
 
             config = ConfigStore.Load();
             currentDevice = config.Devices[0];
@@ -311,13 +317,11 @@ namespace CustomRemoteKey
                 Dispatcher.Invoke(() => HandleButton(e.Profile, e.ButtonId, e.Pressed));
             ble.ProfileChangeRequested += (s, profile) =>
                 Dispatcher.Invoke(() => HandleProfileChange(profile));
-            ble.ClientSubscribed += (s, e) =>
-            {
-                // 設定は UI スレッドで編集されるので、フレームの組み立てだけそちらで行い、
-                // 送信は BLE のスレッドで続ける。
-                var frames = Dispatcher.Invoke(BuildLayoutFrames);
-                _ = SendLayoutAsync(frames);
-            };
+            // 購読検知は取りこぼすことがある (スマホの異常終了を Windows が
+            // 検知できず、再購読でも発火しない) ので、スマホからの明示的な要求を
+            // 本命にして両方を受ける。二重に送っても実害はない。
+            ble.ClientSubscribed += (s, e) => SendLayout();
+            ble.LayoutRequested += (s, e) => SendLayout();
 
             stuckKeyWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             stuckKeyWatchdog.Tick += StuckKeyWatchdog_Tick;
@@ -354,6 +358,14 @@ namespace CustomRemoteKey
         /// 空ラベルは送らずに帯域を節約し、代わりに LayoutBegin で
         /// スマホ側に一旦破棄させる。
         /// </summary>
+        void SendLayout()
+        {
+            // 設定は UI スレッドで編集されるので、フレームの組み立てだけそちらで行い、
+            // 送信は BLE のスレッドで続ける。
+            var frames = Dispatcher.Invoke(BuildLayoutFrames);
+            _ = SendLayoutAsync(frames);
+        }
+
         private List<byte[]> BuildLayoutFrames()
         {
             var frames = new List<byte[]>();
@@ -482,6 +494,7 @@ namespace CustomRemoteKey
         {
             saveDebounce?.Stop();
             SaveConfig();
+            ConfigStore.ClearRunningMarker();
 
             stuckKeyWatchdog?.Stop();
             ReleaseAllPressed();

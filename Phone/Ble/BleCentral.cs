@@ -1,4 +1,4 @@
-using Plugin.BLE;
+﻿using Plugin.BLE;
 using Plugin.BLE.Abstractions;
 using Plugin.BLE.Abstractions.Contracts;
 using Plugin.BLE.Abstractions.EventArgs;
@@ -27,9 +27,21 @@ internal sealed class BleCentral
     /// </summary>
     static readonly TimeSpan KeepaliveInterval = TimeSpan.FromMilliseconds(500);
 
+    /// <summary>
+    /// 生存確認の間隔。
+    ///
+    /// PC 側のプロセスが落ちても、Windows は OS レベルの LE リンクを維持することがあり、
+    /// Plugin.BLE の切断イベントが発火しない。さらに Control は WriteWithoutResponse
+    /// (ACK 無し) なので送信失敗も表に出ず、繋がっているつもりのまま何も効かない
+    /// 状態になる。応答を伴う GATT 読み取りを定期的に投げて検知する。
+    /// </summary>
+    static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
+
     readonly HashSet<(int Profile, int ButtonId)> _held = new();
     readonly SemaphoreSlim _writeLock = new(1, 1);
     System.Threading.Timer _keepalive;
+    System.Threading.Timer _heartbeat;
+    ICharacteristic _info;
 
     public event Action<string> Log;
     public event Action<byte[]> StateReceived;
@@ -75,6 +87,34 @@ internal sealed class BleCentral
         var device = await ScanForServerAsync(ct);
         if (device is null) return false;
 
+        // PC 側アプリが再起動すると GATT のハンドルが変わる。Android は古いハンドルを
+        // キャッシュしており、そのまま繋ぐと読み書きが黙って捨てられる (時々出る
+        // 「サービスなし」も同じ原因)。1度目で駄目ならキャッシュを捨てて張り直す。
+        for (int attempt = 1; attempt <= 2; attempt++)
+        {
+            if (await TryEstablishAsync(device, ct)) return true;
+
+            if (attempt == 1)
+            {
+                Report("接続を確立できませんでした。GATT キャッシュを捨ててやり直します。");
+                RefreshGattCache(device);
+                try { await _adapter.DisconnectDeviceAsync(device); } catch { }
+                await Task.Delay(1500, ct);
+            }
+        }
+
+        // PC 側アプリが強制終了された直後は、Windows が古い GATT 登録を
+        // 1分ほど保持する。その間はサービスが見えるのに応答が返らない。
+        // こちらから消す手段が無いので、待つよう促すしかない。
+        Report("PC 側アプリを強制終了した直後は、Windows が古い接続情報を"
+             + "1分ほど保持します。少し待ってからもう一度お試しください。");
+        try { await _adapter.DisconnectDeviceAsync(device); } catch { }
+        Cleanup();
+        return false;
+    }
+
+    async Task<bool> TryEstablishAsync(IDevice device, CancellationToken ct)
+    {
         try
         {
             Report($"接続中: {device.Name ?? "(名前なし)"} / {device.Id}");
@@ -119,10 +159,23 @@ internal sealed class BleCentral
             _state.ValueUpdated += OnStateUpdated;
             await _state.StartUpdatesAsync(ct);
 
-            await ReadInfoAsync(service, ct);
+            // 実際に応答が返るか確かめる。GATT キャッシュが古いと、接続もサービス取得も
+            // 成功しているように見えて読み書きだけが通らない。ここで弾く。
+            if (!await ReadInfoAsync(service, ct))
+            {
+                Report("PC から応答がありません (GATT キャッシュが古い可能性)。");
+                Cleanup();
+                return false;
+            }
 
             _keepalive = new System.Threading.Timer(
                 OnKeepaliveTick, null, KeepaliveInterval, KeepaliveInterval);
+            _heartbeat = new System.Threading.Timer(
+                OnHeartbeatTick, null, HeartbeatInterval, HeartbeatInterval);
+
+            // レイアウトを要求する。PC 側の購読検知は取りこぼすことがあるので、
+            // こちらから毎回明示的に要求する。
+            await WriteControlAsync(CrkProtocol.RequestLayout());
 
             Report("接続完了。");
             return true;
@@ -252,6 +305,12 @@ internal sealed class BleCentral
                     d, new ConnectParameters(false, true, ConnectionParameterSet.Balanced, true), timeout.Token);
 
                 var svc = await d.GetServiceAsync(CrkProtocol.ServiceUuid, timeout.Token);
+                if (svc is null)
+                {
+                    // 古いキャッシュのせいでサービスが見えないことがある。捨てて一度だけ再試行する。
+                    RefreshGattCache(d);
+                    svc = await d.GetServiceAsync(CrkProtocol.ServiceUuid, timeout.Token);
+                }
                 if (svc is not null)
                 {
                     Report($"  一致: {d.Name}");
@@ -305,16 +364,46 @@ internal sealed class BleCentral
         return new Guid(reversed, bigEndian: true);
     }
 
-    async Task ReadInfoAsync(IService service, CancellationToken ct)
+    /// <summary>
+    /// 応答を伴う読み取りで PC がまだ生きているか確かめる。
+    /// 失敗したら接続を破棄して UI を未接続に戻す。
+    /// </summary>
+    async void OnHeartbeatTick(object state)
+    {
+        var info = _info;
+        if (info is null || _device is null) return;
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            var result = await info.ReadAsync(timeout.Token);
+            if (result.data is null)
+                throw new InvalidOperationException("応答が空です");
+        }
+        catch (Exception ex)
+        {
+            Report($"PC からの応答がありません ({ex.Message})。切断します。");
+            await DisconnectAsync();
+        }
+    }
+
+    /// <summary>
+    /// Info を読んで内容をログに出す。読めたかどうかを疎通確認としても使う。
+    /// </summary>
+    async Task<bool> ReadInfoAsync(IService service, CancellationToken ct)
     {
         try
         {
             var info = await service.GetCharacteristicAsync(CrkProtocol.InfoUuid);
-            if (info is null) return;
+            if (info is null) return false;
+            _info = info;
 
-            var result = await info.ReadAsync(ct);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+
+            var result = await info.ReadAsync(timeout.Token);
             var data = result.data;
-            if (data is null || data.Length < 2) return;
+            if (data is null || data.Length < 2) return false;
 
             // [0]=プロトコルバージョン [1]=プロファイル数 [2..]=(cols, rows) x N [残り]=PC名
             int profiles = data[1];
@@ -326,11 +415,38 @@ internal sealed class BleCentral
             Report($"Info: version={data[0]} profiles={profiles} pc={pcName}");
             for (int i = 0; i < profiles && 2 + i * 2 + 1 < data.Length; i++)
                 Report($"  profile{i}: {data[2 + i * 2]}x{data[2 + i * 2 + 1]}");
+            return true;
         }
         catch (Exception ex)
         {
             Report($"Info の読み取りに失敗: {ex.Message}");
+            return false;
         }
+    }
+
+    /// <summary>
+    /// Android の GATT サービスキャッシュを捨てる。
+    /// BluetoothGatt.refresh() は公開 API ではないので、Java のリフレクション経由で呼ぶ。
+    /// 端末やバージョンによっては塞がれているため、失敗しても処理は続ける。
+    /// </summary>
+    static void RefreshGattCache(IDevice device)
+    {
+#if ANDROID
+        try
+        {
+            var field = device.GetType().GetField("_gatt",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (field?.GetValue(device) is not Android.Bluetooth.BluetoothGatt gatt) return;
+
+            var refresh = gatt.Class.GetMethod("refresh");
+            refresh?.Invoke(gatt);
+            System.Diagnostics.Debug.WriteLine("[BLE] GATT キャッシュを破棄しました");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[BLE] GATT キャッシュの破棄に失敗: {ex.Message}");
+        }
+#endif
     }
 
     void OnStateUpdated(object sender, CharacteristicUpdatedEventArgs e)
@@ -458,12 +574,18 @@ internal sealed class BleCentral
     {
         _keepalive?.Dispose();
         _keepalive = null;
+        _heartbeat?.Dispose();
+        _heartbeat = null;
         lock (_held) _held.Clear();
 
         if (_state is not null)
             _state.ValueUpdated -= OnStateUpdated;
         _state = null;
         _control = null;
+        _info = null;
         _device = null;
+
+        // UI を未接続に戻す。異常切断でもここを必ず通る。
+        Log?.Invoke("未接続になりました。");
     }
 }
