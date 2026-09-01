@@ -2,6 +2,7 @@ using CommunityToolkit.Maui.Alerts;
 using CommunityToolkit.Maui.Core;
 using Phone.Ble;
 using Phone.Ble.Security;
+using ZXing.Net.Maui;
 
 namespace Phone;
 
@@ -13,53 +14,40 @@ namespace Phone;
 /// </summary>
 public partial class QRReading : ContentPage
 {
-    bool scanned = false;
+    // 読み取りからペアリング完了までの間、次の QR を拾わないようにする。
+    // BarcodesDetected はカメラのスレッドから連続で飛んでくる。
+    bool _handling;
 
     public QRReading()
     {
         InitializeComponent();
+
+        // ペアリング QR は 100 文字を超えてそれなりに密なので、
+        // 形式を QR だけに絞ったうえで TryHarder を立てておく。
+        Reader.Options = new BarcodeReaderOptions
+        {
+            Formats = BarcodeFormat.QrCode,
+            AutoRotate = true,
+            TryHarder = true,
+            Multiple = false,
+        };
     }
 
-    private void Camera_CamerasLoaded(object sender, EventArgs e)
+    private void Reader_BarcodesDetected(object sender, BarcodeDetectionEventArgs e)
     {
-        if (Camera.Cameras.Count > 0)
+        string value = e.Results?.FirstOrDefault()?.Value;
+        if (string.IsNullOrEmpty(value)) return;
+
+        // カメラのスレッドで来る。UI に触る前に必ず本スレッドへ移す。
+        MainThread.BeginInvokeOnMainThread(async () =>
         {
-            Camera.Camera = Camera.Cameras.First();
-            MainThread.BeginInvokeOnMainThread(async () =>
-            {
-                await Task.Delay(500);
-                await Camera.StopCameraAsync();
-                await Camera.StartCameraAsync();
-            });
-        }
-    }
+            if (_handling) return;
+            _handling = true;
+            Reader.IsDetecting = false;
 
-    private async void Camera_BarcodeDetected(object sender, Camera.MAUI.ZXingHelper.BarcodeEventArgs args)
-    {
-        if (scanned) return;
-        scanned = true;
-        string scannedText = args.Result[0].Text;
-        Console.WriteLine("Scanned Data : {0}", scannedText);
-        await Camera.StopCameraAsync();
-        Camera.BarCodeDetectionEnabled = false;
-
-        if (DebugMode.IsToggled)
-        {
-            MainThread.BeginInvokeOnMainThread(async () =>
-            {
-                await MakeToast(scannedText);
-                await Task.Delay(1000);
-                await ResumeScanningAsync();
-            });
-            if (scannedText.IndexOf("http://") == 0 || scannedText.IndexOf("https://") == 0)
-            {
-                Uri uri = new(scannedText);
-                await Browser.Default.OpenAsync(uri, BrowserLaunchMode.SystemPreferred);
-            }
-            return;
-        }
-
-        MainThread.BeginInvokeOnMainThread(async () => await RunPairingAsync(scannedText));
+            Console.WriteLine("Scanned Data : {0}", value);
+            await RunPairingAsync(value);
+        });
     }
 
     async Task RunPairingAsync(string qrText)
@@ -146,7 +134,7 @@ public partial class QRReading : ContentPage
         }
     }
 
-    /// <summary>失敗を伝えてスキャンに戻す。読み直せば何度でもやり直せる。</summary>
+    /// <summary>失敗を伝えて読み取りに戻す。読み直せば何度でもやり直せる。</summary>
     async Task FailAsync(string message)
     {
         Processing.IsRunning = false;
@@ -163,22 +151,8 @@ public partial class QRReading : ContentPage
             Console.WriteLine("トーストの表示に失敗: {0}", ex.Message);
         }
 
-        await ResumeScanningAsync();
-    }
-
-    async Task ResumeScanningAsync()
-    {
-        try
-        {
-            scanned = false;
-            Camera.BarCodeDetectionEnabled = true;
-            await Camera.StartCameraAsync();
-        }
-        catch (Exception ex)
-        {
-            // ページを離れる途中などでカメラを開き直せないことがある
-            Console.WriteLine("カメラの再開に失敗: {0}", ex.Message);
-        }
+        _handling = false;
+        Reader.IsDetecting = true;
     }
 
     private async Task MakeToast(string message)
@@ -188,13 +162,26 @@ public partial class QRReading : ContentPage
         await toast.Show(src.Token);
     }
 
+    private void ContentPage_Appearing(object sender, EventArgs e)
+    {
+        _handling = false;
+        Status.Text = "";
+        Reader.IsDetecting = true;
+    }
+
+    /// <summary>
+    /// ページを離れるときは必ず検出とライトを止める。
+    /// カメラを掴んだまま離れると、カメラのコールバックが破棄済みの
+    /// エグゼキュータに積まれてプロセスごと落ちる。
+    /// </summary>
     private void ContentPage_Disappearing(object sender, EventArgs e)
     {
-        Camera.TorchEnabled = false;
+        Reader.IsDetecting = false;
+        Reader.IsTorchOn = false;
     }
 
     private void Torch_Toggled(object sender, ToggledEventArgs e)
     {
-        Camera.TorchEnabled = Torch.IsToggled;
+        Reader.IsTorchOn = Torch.IsToggled;
     }
 }

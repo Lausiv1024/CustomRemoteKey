@@ -329,9 +329,35 @@ status: `0x00` OK / `0x01` PCがペアリング画面を開いていない / `0x
 | `Networking/*` | **全削除**し、`Ble/` として作り直し |
 | `Phone/BLEServer.cs`, `Phone/Client.cs` | **削除** |
 | `Phone/MainPage.xaml.cs` | ボタン押下→BLE送信を新規実装。TCP関連とコメントアウトの塊を除去 |
-| `Phone/QRReading.xaml(.cs)`, Camera.MAUI | **維持**。ペアリングのOOBチャネルとして使う（デバッグモードと文字化けは整理） |
+| `Phone/QRReading.xaml(.cs)` | 作り直し。ペアリングのOOBチャネルとして使う。デバッグモード（スキャン内容のトースト表示とURL自動オープン）は削除 |
+| Camera.MAUI | **廃止**し `ZXing.Net.Maui.Controls` へ乗り換え（Phase 5b の実機検証で判明、下記参照） |
 | `SettingPage.xaml.cs` の Host2IP / IP2Host | 削除（TCP時代のデバッグ用） |
 | 文字化けした日本語リテラル | UTF-8で修復（`SettingPage.xaml.cs`, `QRReading.xaml.cs`） |
+
+## 既知の制約（カメラ / QR読み取り）
+Phase 5b の実機検証で **Camera.MAUI 1.5.1 では QR を読めない**ことが判明した。
+
+- **バーコードのデコーダが同梱されていない。** `CameraView.BarCodeDecoder` の既定値は
+  `null` で、`DecodeBarcode` は先頭で `null` を見て即 return する。
+  つまり `BarCodeDetectionEnabled="True"` にしても `BarcodeDetected` は一度も発火しない。
+  実機ログでもカメラが23秒間ストリーミングして検出ゼロだった。
+  使うには `IBarcodeDecoder` を自前で実装して差し込む必要がある。
+- **カメラ稼働中にページを離れるとプロセスごと落ちる。**
+  `CameraDeviceExecutor` の `RejectedExecutionException` から SIGSEGV になる。
+  ページの `Disappearing` でカメラを止めていなかったのが直接の原因だが、
+  ライブラリ側もカメラのコールバックからビューを触って
+  `CalledFromWrongThreadException` を出しており、素性がよくない。
+- net8 までのアセットしか無く、net10 では net8.0-android34.0 を流用することになる。
+
+→ **`ZXing.Net.Maui.Controls` 0.7.2 に乗り換えた。**
+  `net10.0-android36.0` / `net10.0-ios26.0` のアセットを持ち、
+  デコーダ (`ZXingBarcodeReader`) が `UseBarcodeReader()` で DI 登録される。
+  カメラは CameraX が管理するので、離脱時は `IsDetecting = false` だけでよい。
+
+- **解析フレームは 640x480 固定** (`CameraManager.ScreenSize` がハードコード)。
+  設定で変えられない。ペアリング QR は 106 文字あってそれなりに密なので、
+  読めない場合はまず画面いっぱいに QR を写す。それでも駄目なら QR の中身を
+  短くする（公開鍵の圧縮点形式など）ことを検討する。
 
 ## 既知の制約（BLE）
 - **MTU**: 既定23バイト。接続後に247を要求する。iOSは自動で185程度。

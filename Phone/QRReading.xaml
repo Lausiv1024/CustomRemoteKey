@@ -1,26 +1,31 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
-             xmlns:cv="clr-namespace:Camera.MAUI;assembly=Camera.MAUI"
-             x:Class="Phone.QRReading" Disappearing="ContentPage_Disappearing"
-             Title="QRReading">
-    <ScrollView>
-        <Grid>
-            <VerticalStackLayout
-            Spacing="25" Padding="30,0" VerticalOptions="Center">
-                <Label Text="PC の「デバイスの追加」に表示された QR を読み取ってください。"
-                       LineBreakMode="WordWrap" HorizontalTextAlignment="Center"/>
-                <ActivityIndicator x:Name="Processing" IsRunning="False"/>
-                <Label x:Name="Status" LineBreakMode="WordWrap" HorizontalTextAlignment="Center" FontSize="13"/>
-                <cv:CameraView x:Name="Camera" WidthRequest="400" HeightRequest="400" CamerasLoaded="Camera_CamerasLoaded" BarCodeDetectionEnabled="True"
-                           BarcodeDetected="Camera_BarcodeDetected">
-                </cv:CameraView>
-                <Label Text="Debug Scan Mode"/>
-                <Switch x:Name="DebugMode"/>
-                <Label Text="Torch Enabled"/>
-                <Switch x:Name="Torch" Toggled="Torch_Toggled"/>
+             xmlns:zxing="clr-namespace:ZXing.Net.Maui.Controls;assembly=ZXing.Net.MAUI.Controls"
+             x:Class="Phone.QRReading"
+             Appearing="ContentPage_Appearing" Disappearing="ContentPage_Disappearing"
+             Title="PCの追加">
+    <Grid RowDefinitions="Auto,*,Auto" Padding="16,12">
 
-            </VerticalStackLayout>
+        <VerticalStackLayout Grid.Row="0" Spacing="6">
+            <Label Text="PC の「デバイスの追加」に表示された QR を読み取ってください。"
+                   LineBreakMode="WordWrap" HorizontalTextAlignment="Center"/>
+            <ActivityIndicator x:Name="Processing" IsRunning="False"/>
+            <Label x:Name="Status" LineBreakMode="WordWrap" HorizontalTextAlignment="Center" FontSize="13"/>
+        </VerticalStackLayout>
+
+        <!-- IsDetecting を false にしている間はデコードが走らない。
+             ペアリング処理中に次の QR を拾わないよう、これで止める。 -->
+        <Border Grid.Row="1" Margin="0,12" StrokeThickness="1" StrokeShape="RoundRectangle 8">
+            <zxing:CameraBarcodeReaderView x:Name="Reader"
+                                           CameraLocation="Rear"
+                                           IsDetecting="True"
+                                           BarcodesDetected="Reader_BarcodesDetected"/>
+        </Border>
+
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <Label Text="ライト" VerticalOptions="Center"/>
+            <Switch x:Name="Torch" Grid.Column="1" Toggled="Torch_Toggled"/>
         </Grid>
-    </ScrollView>
+    </Grid>
 </ContentPage>

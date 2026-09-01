@@ -1,5 +1,5 @@
-﻿using Camera.MAUI;
-using CommunityToolkit.Maui;
+﻿using CommunityToolkit.Maui;
+using ZXing.Net.Maui.Controls;
 
 namespace Phone
 {
@@ -10,7 +10,7 @@ namespace Phone
             var builder = MauiApp.CreateBuilder();
             builder
                 .UseMauiApp<App>()
-                .UseMauiCameraView()
+                .UseBarcodeReader()
                 .UseMauiCommunityToolkit()
                 .ConfigureFonts(fonts =>
                 {

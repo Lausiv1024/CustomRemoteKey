@@ -61,7 +61,14 @@
 
 	<ItemGroup>
 	  <PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
-	  <PackageReference Include="Camera.MAUI" Version="1.5.1" />
+	  <!-- QR の読み取り。Camera.MAUI 1.5.1 から乗り換えた。
+	       Camera.MAUI はバーコードのデコーダを同梱しておらず (BarCodeDecoder の既定が null)、
+	       BarCodeDetectionEnabled を立てても BarcodeDetected が一度も発火しない。
+	       加えて net8 までのアセットしか無く、カメラ稼働中にページを離れると
+	       CameraDeviceExecutor の RejectedExecutionException からプロセスが落ちる。
+	       ZXing.Net.MAUI は net10.0-android36.0 のアセットを持ち、CameraX が
+	       ライフサイクルを見るのでどちらも起きない。 -->
+	  <PackageReference Include="ZXing.Net.Maui.Controls" Version="0.7.2" />
 	  <PackageReference Include="CommunityToolkit.Maui" Version="15.0.1" />
 	  <!-- BLE は Central 側としてのみ使う (PC が Peripheral)。Phase 2 以降で利用する。 -->
 	  <PackageReference Include="Plugin.BLE" Version="3.2.1" />
