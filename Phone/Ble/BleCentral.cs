@@ -20,6 +20,17 @@ internal sealed class BleCentral
     ICharacteristic _control;
     ICharacteristic _state;
 
+    /// <summary>
+    /// 押しっぱなしの間、press を定期的に再送する間隔。
+    /// これが無いと PC 側は「長押し中」と「release の取りこぼし」を区別できず、
+    /// ウォッチドッグが正当な長押しを打ち切ってしまう。
+    /// </summary>
+    static readonly TimeSpan KeepaliveInterval = TimeSpan.FromMilliseconds(500);
+
+    readonly HashSet<(int Profile, int ButtonId)> _held = new();
+    readonly SemaphoreSlim _writeLock = new(1, 1);
+    System.Threading.Timer _keepalive;
+
     public event Action<string> Log;
     public event Action<byte[]> StateReceived;
 
@@ -109,6 +120,9 @@ internal sealed class BleCentral
             await _state.StartUpdatesAsync(ct);
 
             await ReadInfoAsync(service, ct);
+
+            _keepalive = new System.Threading.Timer(
+                OnKeepaliveTick, null, KeepaliveInterval, KeepaliveInterval);
 
             Report("接続完了。");
             return true;
@@ -333,11 +347,18 @@ internal sealed class BleCentral
     {
         if (!IsConnected) return;
 
+        var key = (profile, buttonId);
+        lock (_held)
+        {
+            if (pressed) _held.Add(key);
+            else _held.Remove(key);
+        }
+
         try
         {
             var payload = CrkProtocol.ButtonEvent(profile, buttonId, pressed);
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            await _control.WriteAsync(payload);
+            await WriteControlAsync(payload);
             sw.Stop();
             Report($"送信 profile={profile} button={buttonId} {(pressed ? "press" : "release")} ({sw.Elapsed.TotalMilliseconds:F1}ms)");
 
@@ -347,12 +368,55 @@ internal sealed class BleCentral
                 // release が落ちるとキーが押しっぱなしになるため保険で二重に送る。
                 // PC 側は二重の release を無視する。
                 await Task.Delay(20);
-                await _control.WriteAsync(payload);
+                await WriteControlAsync(payload);
             }
         }
         catch (Exception ex)
         {
             Report($"送信に失敗: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 押しっぱなしのボタンについて press を再送する。
+    /// PC 側はこれでタイムスタンプを更新し、ウォッチドッグの発動を先送りする。
+    /// </summary>
+    async void OnKeepaliveTick(object state)
+    {
+        if (!IsConnected) return;
+
+        (int Profile, int ButtonId)[] held;
+        lock (_held)
+        {
+            if (_held.Count == 0) return;
+            held = _held.ToArray();
+        }
+
+        foreach (var (profile, buttonId) in held)
+        {
+            try
+            {
+                await WriteControlAsync(CrkProtocol.ButtonEvent(profile, buttonId, true));
+            }
+            catch (Exception ex)
+            {
+                Report($"キープアライブの送信に失敗: {ex.Message}");
+                return;
+            }
+        }
+    }
+
+    /// <summary>キープアライブと UI からの送信が重ならないように直列化する。</summary>
+    async Task WriteControlAsync(byte[] payload)
+    {
+        await _writeLock.WaitAsync();
+        try
+        {
+            await _control.WriteAsync(payload);
+        }
+        finally
+        {
+            _writeLock.Release();
         }
     }
 
@@ -392,6 +456,10 @@ internal sealed class BleCentral
 
     void Cleanup()
     {
+        _keepalive?.Dispose();
+        _keepalive = null;
+        lock (_held) _held.Clear();
+
         if (_state is not null)
             _state.ValueUpdated -= OnStateUpdated;
         _state = null;

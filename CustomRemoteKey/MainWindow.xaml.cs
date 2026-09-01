@@ -37,7 +37,12 @@ namespace CustomRemoteKey
         /// press だけ届いて release が落ちるとキーが押しっぱなしになる。
         /// Control は WriteWithoutResponse (ACK なし) なので実際に起こりうる。
         /// </summary>
-        static readonly TimeSpan StuckKeyTimeout = TimeSpan.FromSeconds(2);
+        /// <summary>
+        /// スマホは押しっぱなしの間 500ms ごとに press を再送してくる。
+        /// それが 3 回続けて途切れたら release を取りこぼしたとみなす。
+        /// キープアライブがあるので、正当な長押しを打ち切ることはない。
+        /// </summary>
+        static readonly TimeSpan StuckKeyTimeout = TimeSpan.FromMilliseconds(1500);
 
         // press したときの Behaviour インスタンスをそのまま覚えておく。
         // 押下中に割り当てが変わっても、release を取り違えない。
@@ -342,6 +347,14 @@ namespace CustomRemoteKey
 
             if (pressed)
             {
+                // 押しっぱなし中に届く press はキープアライブ。
+                // 押下の継続を知らせるだけなので、時刻の更新だけ行う。
+                if (pressedButtons.TryGetValue(key, out var already))
+                {
+                    pressedButtons[key] = (DateTime.UtcNow, already.Behaviour);
+                    return;
+                }
+
                 var behaviour = devices[currentDevice].Behaviours[profile, buttonId];
                 if (behaviour == null)
                 {
