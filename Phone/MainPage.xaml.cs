@@ -76,6 +76,27 @@ namespace Phone
 
             switch (data[0])
             {
+                case CrkProtocol.OpLayoutBegin:
+                    // [1]=profile [2]=cols [3]=rows [4]=sliderCount
+                    // 空ラベルは送られてこないので、ここで一旦破棄しないと
+                    // PC 側で消したラベルが残ってしまう。
+                    if (data.Length < 2) return;
+                    int begin = data[1];
+                    foreach (var key in _labels.Keys.Where(k => k.Profile == begin).ToList())
+                        _labels.Remove(key);
+                    //TODO Phase 6: data[2]=cols, data[3]=rows, data[4]=sliderCount で
+                    //              グリッドとスライダーを組み直す
+                    break;
+
+                case CrkProtocol.OpLayoutEnd:
+                    if (data.Length < 2) return;
+                    int end = data[1];
+                    MainThread.BeginInvokeOnMainThread(() =>
+                    {
+                        if (end == ProfileMode) RefreshLabels();
+                    });
+                    break;
+
                 case CrkProtocol.OpButtonLabel:
                     // [0]=opcode [1]=profile [2]=buttonId [3..]=UTF-8 のラベル
                     if (data.Length < 3) return;

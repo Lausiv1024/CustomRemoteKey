@@ -36,6 +36,12 @@ namespace CustomRemoteKey.Ble
         public event EventHandler<int> ProfileChangeRequested;
         public event EventHandler<string> Log;
 
+        /// <summary>
+        /// スマホが State の通知を購読したとき。
+        /// ここでレイアウト (ボタン名など) を一括送信する。
+        /// </summary>
+        public event EventHandler ClientSubscribed;
+
         public bool IsRunning { get; private set; }
 
         void Report(string message)
@@ -153,7 +159,12 @@ namespace CustomRemoteKey.Ble
                     UserDescription = "State",
                 });
             _state.SubscribedClientsChanged += (sender, args) =>
-                Report(string.Format("購読クライアント数: {0}", sender.SubscribedClients.Count));
+            {
+                int count = sender.SubscribedClients.Count;
+                Report(string.Format("購読クライアント数: {0}", count));
+                if (count > 0)
+                    ClientSubscribed?.Invoke(this, EventArgs.Empty);
+            };
 
             await AddCharacteristicAsync(CrkProtocol.InfoUuid, "Info",
                 new GattLocalCharacteristicParameters

@@ -36,6 +36,19 @@ namespace CustomRemoteKey.Ble
         public const int MaxLabelBytes = 64;
 
         /// <summary>
+        /// レイアウト送信の開始。スマホ側はこれを受けたら該当プロファイルの
+        /// ラベルを一旦破棄する。空ラベルは送らないので、この破棄が無いと
+        /// 消したはずのラベルが残ってしまう。
+        ///   [0] opcode / [1] profile / [2] cols / [3] rows / [4] sliderCount
+        /// </summary>
+        public static byte[] LayoutBegin(int profile, int cols, int rows, int sliderCount) =>
+            new byte[] { OpLayoutBegin, (byte)profile, (byte)cols, (byte)rows, (byte)sliderCount };
+
+        /// <summary>レイアウト送信の終了。スマホ側はここで画面に反映する。</summary>
+        public static byte[] LayoutEnd(int profile) =>
+            new byte[] { OpLayoutEnd, (byte)profile };
+
+        /// <summary>
         /// State の ButtonLabel フレームを組み立てる。
         ///   [0] opcode / [1] profile / [2] buttonId / [3..] UTF-8 のラベル
         /// </summary>

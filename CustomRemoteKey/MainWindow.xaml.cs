@@ -311,6 +311,13 @@ namespace CustomRemoteKey
                 Dispatcher.Invoke(() => HandleButton(e.Profile, e.ButtonId, e.Pressed));
             ble.ProfileChangeRequested += (s, profile) =>
                 Dispatcher.Invoke(() => HandleProfileChange(profile));
+            ble.ClientSubscribed += (s, e) =>
+            {
+                // 設定は UI スレッドで編集されるので、フレームの組み立てだけそちらで行い、
+                // 送信は BLE のスレッドで続ける。
+                var frames = Dispatcher.Invoke(BuildLayoutFrames);
+                _ = SendLayoutAsync(frames);
+            };
 
             stuckKeyWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             stuckKeyWatchdog.Tick += StuckKeyWatchdog_Tick;
@@ -340,6 +347,41 @@ namespace CustomRemoteKey
             }
             payload.AddRange(Encoding.UTF8.GetBytes(Environment.MachineName));
             return payload.ToArray();
+        }
+
+        /// <summary>
+        /// 全プロファイルのレイアウトを組み立てる。UI スレッドで呼ぶこと。
+        /// 空ラベルは送らずに帯域を節約し、代わりに LayoutBegin で
+        /// スマホ側に一旦破棄させる。
+        /// </summary>
+        private List<byte[]> BuildLayoutFrames()
+        {
+            var frames = new List<byte[]>();
+            if (currentDevice == null) return frames;
+
+            for (int p = 0; p < currentDevice.Profiles.Count; p++)
+            {
+                var profile = currentDevice.Profiles[p];
+                frames.Add(CrkProtocol.LayoutBegin(p, profile.Cols, profile.Rows, profile.Sliders.Count));
+
+                for (int id = 0; id < profile.Buttons.Count; id++)
+                {
+                    string label = profile.Buttons[id].Label;
+                    if (string.IsNullOrEmpty(label)) continue;
+                    frames.Add(CrkProtocol.ButtonLabel(p, id, label));
+                }
+
+                frames.Add(CrkProtocol.LayoutEnd(p));
+            }
+            return frames;
+        }
+
+        private async System.Threading.Tasks.Task SendLayoutAsync(List<byte[]> frames)
+        {
+            foreach (var frame in frames)
+                await ble.NotifyStateAsync(frame);
+
+            Console.WriteLine("レイアウトを送信しました ({0} フレーム)", frames.Count);
         }
 
         /// <summary>スマホから届いたボタンイベントを Behaviour に流す。UI スレッドで呼ぶこと。</summary>
