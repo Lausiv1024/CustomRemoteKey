@@ -1,0 +1,115 @@
+using CustomRemoteKey.Behaviours;
+using System;
+using System.Collections.Generic;
+
+namespace CustomRemoteKey.Model
+{
+    /// <summary>設定ファイルのルート。</summary>
+    public sealed class AppConfig
+    {
+        /// <summary>スキーマのバージョン。将来の移行判定に使う。</summary>
+        public int Version { get; set; } = 1;
+
+        public List<DeviceConfig> Devices { get; set; } = new List<DeviceConfig>();
+    }
+
+    /// <summary>
+    /// ペアリング済みのスマホ 1 台分。プロファイルはデバイスごとに持つ
+    /// (端末によって画面サイズが違うため、グリッドサイズを変えられるようにする)。
+    /// </summary>
+    public sealed class DeviceConfig
+    {
+        public Guid Id { get; set; } = Guid.NewGuid();
+        public string Name { get; set; } = "";
+        public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;
+
+        //TODO Phase 5: ペアリングで埋める。BleAddress は QR に載せてスキャンを不要にするため、
+        //              PairingKey はセッション鍵の導出元 (Base64) として保存する。
+        public string BleAddress { get; set; }
+        public string PairingKey { get; set; }
+
+        public List<ProfileConfig> Profiles { get; set; } = new List<ProfileConfig>();
+
+        public static DeviceConfig CreateDefault(string name)
+        {
+            var device = new DeviceConfig { Name = name };
+            for (int i = 0; i < DefaultLayout.ProfileCount; i++)
+                device.Profiles.Add(ProfileConfig.CreateDefault());
+            return device;
+        }
+
+        /// <summary>プロファイル数が足りない設定ファイルを読んだときに補う。</summary>
+        public void EnsureProfiles()
+        {
+            Profiles ??= new List<ProfileConfig>();
+            while (Profiles.Count < DefaultLayout.ProfileCount)
+                Profiles.Add(ProfileConfig.CreateDefault());
+            foreach (var profile in Profiles)
+                profile.EnsureSize();
+        }
+    }
+
+    /// <summary>プロファイル 1 面。グリッドサイズは面ごとに変えられる。</summary>
+    public sealed class ProfileConfig
+    {
+        public int Cols { get; set; } = DefaultLayout.Cols;
+        public int Rows { get; set; } = DefaultLayout.Rows;
+
+        public List<ButtonConfig> Buttons { get; set; } = new List<ButtonConfig>();
+
+        //TODO Phase 6: 本数可変。動作の実装もそこで行う。
+        public List<SliderConfig> Sliders { get; set; } = new List<SliderConfig>();
+
+        public int ButtonCount => Cols * Rows;
+
+        public static ProfileConfig CreateDefault()
+        {
+            var profile = new ProfileConfig();
+            profile.EnsureSize();
+            return profile;
+        }
+
+        /// <summary>Buttons の要素数を Cols*Rows に合わせる。グリッド変更時にも使う。</summary>
+        public void EnsureSize()
+        {
+            Buttons ??= new List<ButtonConfig>();
+            Sliders ??= new List<SliderConfig>();
+
+            while (Buttons.Count < ButtonCount) Buttons.Add(new ButtonConfig());
+            if (Buttons.Count > ButtonCount) Buttons.RemoveRange(ButtonCount, Buttons.Count - ButtonCount);
+        }
+
+        public ButtonConfig ButtonAt(int index) =>
+            index >= 0 && index < Buttons.Count ? Buttons[index] : null;
+    }
+
+    public sealed class ButtonConfig
+    {
+        public string Label { get; set; } = "";
+        public ButtonBehaviour Behaviour { get; set; }
+    }
+
+    public enum SliderMode
+    {
+        /// <summary>ツマミの位置がそのまま値。音量バーのような使い方。</summary>
+        Absolute = 0,
+
+        /// <summary>動かした分を差分として送る。離すと中央に戻る。</summary>
+        Relative = 1,
+    }
+
+    public sealed class SliderConfig
+    {
+        public string Label { get; set; } = "";
+        public SliderMode Mode { get; set; } = SliderMode.Absolute;
+        public SliderBehaviour Behaviour { get; set; }
+    }
+
+    /// <summary>既定のレイアウト。定数の単一の情報源。</summary>
+    public static class DefaultLayout
+    {
+        public const int ProfileCount = 6;
+        public const int Cols = 4;
+        public const int Rows = 5;
+    }
+}

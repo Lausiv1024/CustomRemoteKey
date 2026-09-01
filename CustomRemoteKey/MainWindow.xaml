@@ -62,11 +62,8 @@
                     <TextBlock x:Name="ProfileName" Text="ボタン名"/>
                     <TextBox x:Name="ProfName" Text="" TextChanged="ProfName_TextChanged" KeyDown="ProfName_KeyDown"/>
                     <TextBlock Text="モード選択"/>
-                    <ComboBox Name="Profiles" HorizontalAlignment="Stretch" SelectedIndex="0" SelectionChanged="Profiles_SelectionChanged">
-                        <ComboBoxItem Name="None" Content="なし"/>
-                        <ComboBoxItem Name="CustomHotKey" Content="ホットキー"/>
-                        <ComboBoxItem Name="PlaySound" Content="音声再生"/>
-                    </ComboBox>
+                    <!-- 項目は BehaviourRegistry から動的に組み立てる -->
+                    <ComboBox Name="Profiles" HorizontalAlignment="Stretch" SelectionChanged="Profiles_SelectionChanged"/>
                     <ui:SimpleStackPanel Spacing="10" x:Name="BehaviourContext">
 
                     </ui:SimpleStackPanel>

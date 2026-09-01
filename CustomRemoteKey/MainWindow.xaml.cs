@@ -1,22 +1,16 @@
-﻿using CustomRemoteKey.Behaviours;
+using CustomRemoteKey.Behaviours;
+using CustomRemoteKey.Behaviours.Views;
 using CustomRemoteKey.Ble;
+using CustomRemoteKey.Model;
 using CustomRemoteKey.Native;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
-using System.Windows.Documents;
 using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Navigation;
 using System.Windows.Threading;
-using System.Windows.Shapes;
 
 namespace CustomRemoteKey
 {
@@ -27,11 +21,24 @@ namespace CustomRemoteKey
     {
         public static MainWindow Instance { get; private set; }
 
-        private const int ButtonCountX = DeviceProperty.DefaultCols;
-        private const int ButtonCountY = DeviceProperty.DefaultRows;
-        Style ButtonDefault;
-
         readonly BlePeripheral ble = new BlePeripheral();
+
+        AppConfig config;
+        DeviceConfig currentDevice;
+        int currentProfileMode = 0;
+        int selectedButtonId = -1;
+
+        bool NotSelected => selectedButtonId < 0;
+
+        internal bool IsInHotKeySetting = false;
+
+        /// <summary>キー設定中の View。グローバルフックが拾ったキーをここへ流す。</summary>
+        internal HotKeyBehaviourView ActiveHotKeyView { get; set; }
+
+        ProfileConfig CurrentProfile =>
+            currentDevice != null && currentProfileMode < currentDevice.Profiles.Count
+                ? currentDevice.Profiles[currentProfileMode]
+                : null;
 
         /// <summary>
         /// press だけ届いて release が落ちるとキーが押しっぱなしになる。
@@ -45,212 +52,205 @@ namespace CustomRemoteKey
 
         // press したときの Behaviour インスタンスをそのまま覚えておく。
         // 押下中に割り当てが変わっても、release を取り違えない。
-        readonly Dictionary<(int Profile, int ButtonId), (DateTime At, BehaviourBase Behaviour)> pressedButtons =
-            new Dictionary<(int, int), (DateTime, BehaviourBase)>();
+        readonly Dictionary<(int Profile, int ButtonId), (DateTime At, ButtonBehaviour Behaviour)> pressedButtons =
+            new Dictionary<(int, int), (DateTime, ButtonBehaviour)>();
         DispatcherTimer stuckKeyWatchdog;
 
-        int currentProfileMode = 0;
-        int selectedButtonX = -1, selectedButtonY = -1;
-
-        bool NotSelected => selectedButtonX == -1 && selectedButtonY == -1;
-        internal bool IsInHotKeySetting = false;
-
-        //現在設定中のデバイス
-        int currentDevice = -1;
-
-        public List<DeviceProperty> devices = new List<DeviceProperty>();
+        // 編集のたびに書き込むと重いので、少し待ってからまとめて保存する
+        DispatcherTimer saveDebounce;
 
         readonly KeyboardHook hook;
 
         public MainWindow()
         {
             InitializeComponent();
-            
+
             this.Hide();
 #if DEBUG
             this.Show();
 #endif
-
-            for (int i = 0; i < ButtonCountX; i++)
-                Buttons.ColumnDefinitions.Add(new ColumnDefinition());
-            for (int i = 0; i < ButtonCountY; i++)
-                Buttons.RowDefinitions.Add(new RowDefinition());
-            int count = 0;
-            for (int x = 0; x < ButtonCountX; x++)
-            {
-                for (int y = 0; y < ButtonCountY; y++)
-                {
-                    var but = new Button();
-                    Grid.SetRow(but, y);
-                    Grid.SetColumn(but, x);
-                    but.HorizontalAlignment = HorizontalAlignment.Stretch;
-                    but.VerticalAlignment = VerticalAlignment.Stretch;
-                    but.Margin = new Thickness(10);
-                    
-                    but.Click += (s, e) =>
-                    {
-                        Button button =(Button) s;
-                        var a = Buttons.Children.Cast<Button>();
-                        foreach (var b in a)
-                        {
-                            b.Style = ButtonDefault;
-                        }
-                        
-                        button.Style =(Style) FindResource("AccentButtonStyle");
-                        Console.WriteLine("Button Clicked Row : {0} Column : {1}", Grid.GetRow(button), Grid.GetColumn(button));
-                        selectedButtonX = Grid.GetColumn(button);
-                        selectedButtonY = Grid.GetRow(button);
-                        var d = devices[currentDevice];
-                        
-                        ProfName.Text = d.ButtonName[currentProfileMode, selectedButtonX + selectedButtonY * 4];
-                        setUISelectionFromBehaviour(d.Behaviours[currentProfileMode, selectedButtonX + selectedButtonY * 4]);
-                    };
-                    Buttons.Children.Add(but);
-                    
-                    count++;
-                    Activated += (s, e) =>
-                    {
-                        if (!hook.IsHooking) hook.Hook();
-                    };
-                    Deactivated +=(s, e) =>{
-                        if (hook.IsHooking) hook.Unhook();
-                    };
-                }
-                ButtonDefault = ((Button) Buttons.Children[0]).Style;
-            }
-            //TODO Phase 5: ダミーデバイス。設定ファイルからの読み込みに置き換える
-            devices.Add(new DeviceProperty() { Id = Guid.NewGuid(), Name = "Sample"});
-
-            SelectDevice.ContextMenu = new ContextMenu();
-            SelectDevice.Click += (s, e) => SelectDevice.ContextMenu.IsOpen = true;
-            
-            var item = new MenuItem();
-            item.Header = "デバイスの追加";
-            item.Click += (s, e) =>
-            {
-                var dialog = new AddDevice();
-                dialog.ShowDialog();
-            };
-            SelectDevice.ContextMenu.Items.Add(item);
-            currentDevice = 0;
-            foreach (var device in devices)
-            {
-                AddNewDevice(device);
-            }
-            if (currentDevice >= 0)
-            {
-                SelectDevice.Content = devices[currentDevice].Name;
-                LoadProfile();
-            }
-
             Instance = this;
+
+            config = ConfigStore.Load();
+            currentDevice = config.Devices[0];
+
+            BuildProfileButtons();
+            BuildBehaviourModeList();
+            BuildDeviceMenu();
+
+            SelectDevice.Content = currentDevice.Name;
+            LoadProfile();
 
             hook = new KeyboardHook();
             hook.KeyDownEvent += Hook_KeyDownEvent;
-            hook.KeyUpEvent += (s, e) =>
-            {
-                if (NotSelected) return;
-                var behaviour1 = devices[currentDevice].Behaviours[currentProfileMode, selectedButtonX + selectedButtonY * 4];
-                if (behaviour1 != null && behaviour1 is InputHotKey)
-                {
-                    var hotkey = behaviour1 as InputHotKey;
-                    hotkey.KeySettingComplete();
-                }
-
-                IsInHotKeySetting = false;
-            };
+            hook.KeyUpEvent += Hook_KeyUpEvent;
             hook.Hook();
+
+            Activated += (s, e) => { if (!hook.IsHooking) hook.Hook(); };
+            Deactivated += (s, e) => { if (hook.IsHooking) hook.Unhook(); };
+
+            saveDebounce = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            saveDebounce.Tick += (s, e) => { saveDebounce.Stop(); SaveConfig(); };
 
             StartBle();
         }
 
-        private void Hook_KeyDownEvent(object sender, KeyboardHook.KeyEventArg e)
+        // ------------------------------------------------------------------
+        // UI 構築
+        // ------------------------------------------------------------------
+
+        void BuildProfileButtons()
         {
-            Console.WriteLine("KeyCode : {0}", e.KeyCode);
-            e.TrashInput = IsInHotKeySetting;
-            if (IsInHotKeySetting && !NotSelected)
+            var profile = CurrentProfile;
+            Buttons.Children.Clear();
+            Buttons.ColumnDefinitions.Clear();
+            Buttons.RowDefinitions.Clear();
+
+            for (int i = 0; i < profile.Cols; i++)
+                Buttons.ColumnDefinitions.Add(new ColumnDefinition());
+            for (int i = 0; i < profile.Rows; i++)
+                Buttons.RowDefinitions.Add(new RowDefinition());
+
+            for (int id = 0; id < profile.ButtonCount; id++)
             {
-                var behaviour = devices[currentDevice].Behaviours[currentProfileMode, selectedButtonX + selectedButtonY * 4];
-                if (behaviour != null && behaviour is InputHotKey)
+                var but = new Button
                 {
-                    var hotkey = behaviour as InputHotKey;
-                    if (e.KeyCode == 160 || e.KeyCode == 161)
-                        hotkey.HasShift = true;
-                    else if (e.KeyCode == 162 || e.KeyCode == 163)
-                        hotkey.HasCtrl = true;
-                    else if (e.KeyCode == 164 || e.KeyCode == 165)
-                        hotkey.HasAlt = true;
-                    else if (e.KeyCode == 91 || e.KeyCode == 92)
-                        hotkey.HasWin = true;
-                    hotkey.setKeyCode(e.KeyCode);
-                }
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    Margin = new Thickness(10),
+                    Tag = id,
+                };
+                Grid.SetColumn(but, id % profile.Cols);
+                Grid.SetRow(but, id / profile.Cols);
+                but.Click += ControlButton_Click;
+                Buttons.Children.Add(but);
             }
         }
 
-        private void AddNewDevice(DeviceProperty device)
+        void BuildBehaviourModeList()
         {
-            var d = new MenuItem();
-            d.Header = device.Name;
-            d.Click += (s, e) =>
-            {
-                var item12 = (MenuItem)s;
-                SelectDevice.Content = item12.Header;
-            };
-            SelectDevice.ContextMenu.Items.Add(d);
+            Profiles.Items.Clear();
+            Profiles.Items.Add(new ComboBoxItem { Content = "なし" });
+            foreach (var entry in BehaviourRegistry.ButtonBehaviours)
+                Profiles.Items.Add(new ComboBoxItem { Content = entry.DisplayName });
+            Profiles.SelectedIndex = 0;
         }
 
-        private void LoadProfile()
+        void BuildDeviceMenu()
         {
-            for (int i = 0; i < 20; i++)
-            {
-                GetControlButton(i % 4, i / 4).Content =
-                 devices[currentDevice].ButtonName[currentProfileMode, i];
-            }
-            if (selectedButtonX < 0 || selectedButtonY < 0) return;
-            ProfName.Text = devices[currentDevice].ButtonName[currentProfileMode, selectedButtonX + selectedButtonY * 4];
+            SelectDevice.ContextMenu = new ContextMenu();
+            SelectDevice.Click += (s, e) => SelectDevice.ContextMenu.IsOpen = true;
+
+            var add = new MenuItem { Header = "デバイスの追加" };
+            add.Click += (s, e) => new AddDevice().ShowDialog();
+            SelectDevice.ContextMenu.Items.Add(add);
+            SelectDevice.ContextMenu.Items.Add(new Separator());
+
+            foreach (var device in config.Devices)
+                AddDeviceMenuItem(device);
         }
 
-        private Button GetControlButton(int column, int row)
+        void AddDeviceMenuItem(DeviceConfig device)
         {
-            if (row >= ButtonCountY || column >= ButtonCountX) return null;
-            return Buttons.Children.Cast<Button>()
-                .Where(b => Grid.GetRow(b) == row && Grid.GetColumn(b) == column).FirstOrDefault();
+            var item = new MenuItem { Header = device.Name };
+            item.Click += (s, e) => SwitchDevice(device);
+            SelectDevice.ContextMenu.Items.Add(item);
         }
 
-        private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        void SwitchDevice(DeviceConfig device)
         {
-            e.Cancel = true;
-
-            this.Hide();
-#if DEBUG
-            Close_Click(null, null);
-#endif
-        }
-
-        private void OnProfileButtonClicked(object sender, RoutedEventArgs e)
-        {
-            Button but  = (Button) sender;
-            int profileIndex = Grid.GetColumn(but);
-            currentProfileMode = profileIndex;
-            Console.WriteLine("Profile {0}", profileIndex);
+            ReleaseAllPressed();
+            currentDevice = device;
+            currentProfileMode = 0;
+            selectedButtonId = -1;
+            SelectDevice.Content = device.Name;
+            BuildProfileButtons();
             LoadProfile();
         }
 
-        private void Close_Click(object sender, RoutedEventArgs e)
+        Button GetControlButton(int buttonId) =>
+            Buttons.Children.Cast<Button>().FirstOrDefault(b => (int)b.Tag == buttonId);
+
+        void ControlButton_Click(object sender, RoutedEventArgs e)
         {
-            stuckKeyWatchdog?.Stop();
-            ReleaseAllPressed();
-            ble.Stop();
-            hook.Unhook();
-            Application.Current.Shutdown();
+            var button = (Button)sender;
+            foreach (Button b in Buttons.Children)
+                b.ClearValue(StyleProperty);
+            button.Style = (Style)FindResource("AccentButtonStyle");
+
+            selectedButtonId = (int)button.Tag;
+
+            var config = CurrentProfile.ButtonAt(selectedButtonId);
+            ProfName.Text = config?.Label ?? "";
+            Profiles.SelectedIndex = BehaviourRegistry.IndexOf(config?.Behaviour);
+            UpdateSettingUI(config?.Behaviour);
+        }
+
+        void LoadProfile()
+        {
+            var profile = CurrentProfile;
+            for (int id = 0; id < profile.ButtonCount; id++)
+            {
+                var button = GetControlButton(id);
+                if (button != null) button.Content = profile.Buttons[id].Label;
+            }
+
+            if (NotSelected) return;
+            var config = profile.ButtonAt(selectedButtonId);
+            ProfName.Text = config?.Label ?? "";
+            Profiles.SelectedIndex = BehaviourRegistry.IndexOf(config?.Behaviour);
+            UpdateSettingUI(config?.Behaviour);
+        }
+
+        void UpdateSettingUI(ButtonBehaviour behaviour)
+        {
+            BehaviourContext.Children.Clear();
+            ActiveHotKeyView = null;
+            BehaviourRegistry.CreateView(behaviour)?.Build(BehaviourContext);
+        }
+
+        // ------------------------------------------------------------------
+        // 設定の編集
+        // ------------------------------------------------------------------
+
+        private void OnProfileButtonClicked(object sender, RoutedEventArgs e)
+        {
+            int index = Grid.GetColumn((Button)sender);
+            HandleProfileChange(index);
+        }
+
+        private void Profiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (NotSelected) return;
+
+            var config = CurrentProfile.ButtonAt(selectedButtonId);
+            if (config == null) return;
+
+            var entry = BehaviourRegistry.FromIndex(Profiles.SelectedIndex);
+            if (entry == null)
+            {
+                config.Behaviour = null;
+            }
+            else if (config.Behaviour == null || config.Behaviour.Kind != entry.Kind)
+            {
+                config.Behaviour = entry.Create();
+            }
+
+            UpdateSettingUI(config.Behaviour);
+            MarkConfigDirty();
         }
 
         private void ProfName_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (selectedButtonX < 0 || selectedButtonY < 0) return;
-            var button = GetControlButton(selectedButtonX, selectedButtonY);
-            button.Content = ((TextBox) sender).Text;
-            devices[currentDevice].ButtonName[currentProfileMode, selectedButtonX + selectedButtonY * 4] = (string)button.Content;
+            if (NotSelected) return;
+
+            var config = CurrentProfile.ButtonAt(selectedButtonId);
+            if (config == null) return;
+
+            config.Label = ((TextBox)sender).Text;
+            var button = GetControlButton(selectedButtonId);
+            if (button != null) button.Content = config.Label;
+            MarkConfigDirty();
         }
 
         /// <summary>
@@ -262,59 +262,47 @@ namespace CustomRemoteKey
         {
             if (e.Key != Key.Enter) return;
             e.Handled = true;
-
-            if (NotSelected || currentDevice < 0) return;
-
-            int buttonId = selectedButtonX + selectedButtonY * ButtonCountX;
-            string label = devices[currentDevice].ButtonName[currentProfileMode, buttonId];
-
-            await ble.NotifyStateAsync(
-                CrkProtocol.ButtonLabel(currentProfileMode, buttonId, label));
-            Console.WriteLine("ラベル送信 {0}/{1}: {2}", currentProfileMode, buttonId, label);
-        }
-
-        private void Profiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
             if (NotSelected) return;
-            var behaviour = GetBehaviour(Profiles.SelectedIndex);
-            devices[currentDevice].Behaviours[currentProfileMode, selectedButtonX + selectedButtonY * 4] = behaviour;
-            updateSettingUI(behaviour);
+
+            string label = CurrentProfile.ButtonAt(selectedButtonId)?.Label ?? "";
+            await ble.NotifyStateAsync(CrkProtocol.ButtonLabel(currentProfileMode, selectedButtonId, label));
+            Console.WriteLine("ラベル送信 {0}/{1}: {2}", currentProfileMode, selectedButtonId, label);
         }
 
-        private BehaviourBase GetBehaviour(int index)
+        internal void MarkConfigDirty()
         {
-            var behaviour = devices[currentDevice].Behaviours[currentProfileMode, selectedButtonX + selectedButtonY * 4];
-            switch (index)
-            {
-                case 1://InputHotKey
-                    return behaviour != null && (behaviour is InputHotKey) ? behaviour : new InputHotKey();
-                case 2:
-                    return behaviour != null && behaviour is PlaySound ? behaviour : new PlaySound();
-            }
-            return null;
+            saveDebounce.Stop();
+            saveDebounce.Start();
         }
 
-        private void setUISelectionFromBehaviour(BehaviourBase behaviour)
+        void SaveConfig()
         {
-            if (behaviour is null)
-                Profiles.SelectedIndex = 0;
-            else if (behaviour is InputHotKey)
-                Profiles.SelectedIndex = 1;
-            else if (behaviour is PlaySound)
-                Profiles.SelectedIndex = 2;
-            updateSettingUI(behaviour);
+            ConfigStore.Save(config);
+            Console.WriteLine("設定を保存しました");
         }
 
-        private void updateSettingUI(BehaviourBase behaviour)
+        // ------------------------------------------------------------------
+        // キーボードフック (ホットキーの設定用)
+        // ------------------------------------------------------------------
+
+        private void Hook_KeyDownEvent(object sender, KeyboardHook.KeyEventArg e)
         {
-            BehaviourContext.Children.Clear();
-            behaviour?.DeploySettingUI(BehaviourContext);
+            e.TrashInput = IsInHotKeySetting;
+            if (IsInHotKeySetting)
+                ActiveHotKeyView?.ApplyKeyDown(e.KeyCode);
         }
 
-        private void TaskbarIcon_TrayMouseDoubleClick(object sender, RoutedEventArgs e)
+        private void Hook_KeyUpEvent(object sender, KeyboardHook.KeyEventArg e)
         {
-            Show();
+            if (!IsInHotKeySetting) return;
+            ActiveHotKeyView?.CompleteSetting();
+            IsInHotKeySetting = false;
+            MarkConfigDirty();
         }
+
+        // ------------------------------------------------------------------
+        // BLE
+        // ------------------------------------------------------------------
 
         private async void StartBle()
         {
@@ -338,18 +326,17 @@ namespace CustomRemoteKey
         ///   [2..]   プロファイルごとに (cols, rows)
         ///   [残り]  PC 名 (UTF-8)
         /// </summary>
-        private static byte[] BuildInfoPayload()
+        private byte[] BuildInfoPayload()
         {
             var payload = new List<byte>
             {
                 CrkProtocol.ProtocolVersion,
-                DeviceProperty.ProfileCount,
+                (byte)currentDevice.Profiles.Count,
             };
-            for (int i = 0; i < DeviceProperty.ProfileCount; i++)
+            foreach (var profile in currentDevice.Profiles)
             {
-                //TODO Phase 6: プロファイルごとの実際のグリッドサイズを返す
-                payload.Add(DeviceProperty.DefaultCols);
-                payload.Add(DeviceProperty.DefaultRows);
+                payload.Add((byte)profile.Cols);
+                payload.Add((byte)profile.Rows);
             }
             payload.AddRange(Encoding.UTF8.GetBytes(Environment.MachineName));
             return payload.ToArray();
@@ -358,9 +345,11 @@ namespace CustomRemoteKey
         /// <summary>スマホから届いたボタンイベントを Behaviour に流す。UI スレッドで呼ぶこと。</summary>
         private void HandleButton(int profile, int buttonId, bool pressed)
         {
-            if (currentDevice < 0 || currentDevice >= devices.Count) return;
-            if (profile < 0 || profile >= DeviceProperty.ProfileCount) return;
-            if (buttonId < 0 || buttonId >= DeviceProperty.ButtonsPerProfile) return;
+            if (currentDevice == null) return;
+            if (profile < 0 || profile >= currentDevice.Profiles.Count) return;
+
+            var target = currentDevice.Profiles[profile].ButtonAt(buttonId);
+            if (target == null) return;
 
             var key = (profile, buttonId);
 
@@ -374,14 +363,13 @@ namespace CustomRemoteKey
                     return;
                 }
 
-                var behaviour = devices[currentDevice].Behaviours[profile, buttonId];
-                if (behaviour == null)
+                if (target.Behaviour == null)
                 {
                     Console.WriteLine("Button {0}/{1}: Behaviour 未設定", profile, buttonId);
                     return;
                 }
-                pressedButtons[key] = (DateTime.UtcNow, behaviour);
-                behaviour.OnButtonPressed();
+                pressedButtons[key] = (DateTime.UtcNow, target.Behaviour);
+                target.Behaviour.OnPressed();
             }
             else
             {
@@ -390,20 +378,23 @@ namespace CustomRemoteKey
                 if (pressedButtons.TryGetValue(key, out var entry))
                 {
                     pressedButtons.Remove(key);
-                    entry.Behaviour.OnButtonReleased();
+                    entry.Behaviour.OnReleased();
                 }
             }
         }
 
         private void HandleProfileChange(int profile)
         {
-            if (profile < 0 || profile >= DeviceProperty.ProfileCount) return;
+            if (currentDevice == null) return;
+            if (profile < 0 || profile >= currentDevice.Profiles.Count) return;
 
             // press 中に切り替わると release が別プロファイルに飛んでしまうので、
             // 先に押しっぱなしを解除しておく。
             ReleaseAllPressed();
 
             currentProfileMode = profile;
+            selectedButtonId = -1;
+            BuildProfileButtons();
             LoadProfile();
         }
 
@@ -421,15 +412,42 @@ namespace CustomRemoteKey
                 Console.WriteLine("Watchdog: {0}/{1} の release が届かないため強制解除",
                     entry.Key.Profile, entry.Key.ButtonId);
                 pressedButtons.Remove(entry.Key);
-                entry.Value.Behaviour.OnButtonReleased();
+                entry.Value.Behaviour.OnReleased();
             }
         }
 
         private void ReleaseAllPressed()
         {
             foreach (var entry in pressedButtons.Values.ToList())
-                entry.Behaviour.OnButtonReleased();
+                entry.Behaviour.OnReleased();
             pressedButtons.Clear();
         }
+
+        // ------------------------------------------------------------------
+        // ウィンドウ
+        // ------------------------------------------------------------------
+
+        private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            e.Cancel = true;
+            this.Hide();
+#if DEBUG
+            Close_Click(null, null);
+#endif
+        }
+
+        private void Close_Click(object sender, RoutedEventArgs e)
+        {
+            saveDebounce?.Stop();
+            SaveConfig();
+
+            stuckKeyWatchdog?.Stop();
+            ReleaseAllPressed();
+            ble.Stop();
+            hook.Unhook();
+            Application.Current.Shutdown();
+        }
+
+        private void TaskbarIcon_TrayMouseDoubleClick(object sender, RoutedEventArgs e) => Show();
     }
 }

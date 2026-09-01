@@ -242,8 +242,10 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 ## データモデルと永続化
 - 設定のマスターはPC。`%AppData%\CustomRemoteKey\config.json` に保存（System.Text.Json）。
 - 保持する内容
-  - `devices[]` : デバイスID / 表示名 / BLEアドレス / `PairingKey` / 登録日時
-  - `profiles[]` : 6面。各面が `{ cols, rows, buttons[], sliders[] }` を持つ
+  - `devices[]` : デバイスID / 表示名 / BLEアドレス / `PairingKey` / 登録日時 / `profiles[]`
+  - **`profiles[]` はデバイスごとに持つ**。端末によって画面サイズが違うので
+    グリッドサイズを変えられるようにするため。6面。
+  - `profiles[n]` : `{ cols, rows, buttons[], sliders[] }`
   - `buttons[]` : `{ label, behaviour { type, params } }` を `cols*rows` 個
   - `sliders[]` : `{ label, mode(絶対/相対), behaviour { type, params } }` を可変個
 - **固定長配列 `[6,20]` は使わない。** 現行の `DeviceProperty` は `BehaviourBase[6,20]` /
@@ -339,7 +341,7 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
   Control の profile/buttonId で Behaviour を引いて発火する。
   押しっぱなし防止ウォッチドッグ (2秒) も実装・実機確認済み。
   Info はプロファイル数とグリッドサイズを返し、スマホ側は決め打ちしない。
-- **Phase 4 — Behaviour分離 + 設定の永続化**
+- **Phase 4 — Behaviour分離 + 設定の永続化** ✅ 完了
   データ/UI分離、`Registry` の正常化、config.jsonの読み書き。
   **スライダーを含めたモデル** (`profiles[] -> { cols, rows, buttons[], sliders[] }`) と
   `ButtonBehaviour` / `SliderBehaviour` の分岐もここで入れる。動作の実装は Phase 6。

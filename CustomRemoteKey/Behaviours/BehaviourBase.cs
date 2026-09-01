@@ -1,28 +1,44 @@
-﻿using ModernWpf.Controls;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-using System.Windows;
+using System.Text.Json.Serialization;
 
 namespace CustomRemoteKey.Behaviours
 {
+    /// <summary>
+    /// ボタン / スライダーに割り当てる動作の基底。
+    ///
+    /// **UI に依存しないこと。** 設定UIの構築は Behaviours/Views/ 側の責務。
+    /// ここに WPF の型を持ち込むと、シリアライズできなくなり Avalonia 移行も塞ぐ。
+    /// </summary>
     public abstract class BehaviourBase
     {
-        public string Name { get; protected set; }
-        public string DisplayName { get; set; }
+        /// <summary>設定ファイル上の種別名。Registry のキーと一致させる。</summary>
+        [JsonIgnore]
+        public abstract string Kind { get; }
+    }
 
-        public BehaviourBase(string name, string displayName)
-        {
-            Name = name;
-            DisplayName = displayName;
-        }
+    /// <summary>
+    /// ボタンに割り当てる動作。
+    /// 多態シリアライズの属性は、プロパティの宣言型であるこのクラスに付ける必要がある
+    /// (BehaviourBase 側に付けても効かない)。
+    /// </summary>
+    [JsonPolymorphic]
+    [JsonDerivedType(typeof(HotKeyBehaviour), HotKeyBehaviour.KindName)]
+    [JsonDerivedType(typeof(PlaySoundBehaviour), PlaySoundBehaviour.KindName)]
+    public abstract class ButtonBehaviour : BehaviourBase
+    {
+        public abstract void OnPressed();
 
-        public abstract bool OnButtonPressed();
+        public abstract void OnReleased();
+    }
 
-        public abstract bool OnButtonReleased();
+    /// <summary>
+    /// スライダーに割り当てる動作。
+    /// 絶対値スライダーは <see cref="OnAbsolute"/>、相対値スライダーは <see cref="OnDelta"/> が呼ばれる。
+    /// TODO Phase 6: 音量・スクロールなどの実装を追加する。
+    /// </summary>
+    public abstract class SliderBehaviour : BehaviourBase
+    {
+        public abstract void OnAbsolute(byte value);
 
-        public abstract void DeploySettingUI(SimpleStackPanel parent);
+        public abstract void OnDelta(sbyte delta);
     }
 }

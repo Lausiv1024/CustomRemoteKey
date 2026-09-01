@@ -1,0 +1,101 @@
+using System;
+using System.IO;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace CustomRemoteKey.Model
+{
+    /// <summary>
+    /// 設定ファイルの読み書き。%AppData%\CustomRemoteKey\config.json。
+    /// </summary>
+    public static class ConfigStore
+    {
+        static readonly JsonSerializerOptions Options = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            // 日本語のラベルを \uXXXX にエスケープさせない (手で開いて読めるように)
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        };
+
+        public static string DirectoryPath =>
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CustomRemoteKey");
+
+        public static string FilePath => Path.Combine(DirectoryPath, "config.json");
+
+        public static AppConfig Load()
+        {
+            try
+            {
+                if (!File.Exists(FilePath))
+                {
+                    Console.WriteLine("設定ファイルが無いので新規作成します: {0}", FilePath);
+                    return CreateDefault();
+                }
+
+                var json = File.ReadAllText(FilePath);
+                var config = JsonSerializer.Deserialize<AppConfig>(json, Options);
+                if (config == null) return CreateDefault();
+
+                config.Devices ??= new System.Collections.Generic.List<DeviceConfig>();
+                foreach (var device in config.Devices)
+                    device.EnsureProfiles();
+
+                if (config.Devices.Count == 0)
+                    config.Devices.Add(DeviceConfig.CreateDefault("未登録のデバイス"));
+
+                Console.WriteLine("設定を読み込みました: {0} ({1} デバイス)", FilePath, config.Devices.Count);
+                return config;
+            }
+            catch (Exception ex)
+            {
+                // 壊れた設定で起動不能になるより、退避して初期状態で立ち上げる方がまし
+                Console.WriteLine("設定の読み込みに失敗: {0}", ex.Message);
+                TryBackupBrokenFile();
+                return CreateDefault();
+            }
+        }
+
+        public static void Save(AppConfig config)
+        {
+            try
+            {
+                Directory.CreateDirectory(DirectoryPath);
+
+                // 書き込み中の電源断で設定を失わないよう、一時ファイル経由で置き換える
+                var temp = FilePath + ".tmp";
+                File.WriteAllText(temp, JsonSerializer.Serialize(config, Options));
+
+                if (File.Exists(FilePath)) File.Replace(temp, FilePath, null);
+                else File.Move(temp, FilePath);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("設定の保存に失敗: {0}", ex.Message);
+            }
+        }
+
+        static AppConfig CreateDefault()
+        {
+            var config = new AppConfig();
+            config.Devices.Add(DeviceConfig.CreateDefault("未登録のデバイス"));
+            return config;
+        }
+
+        static void TryBackupBrokenFile()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                var backup = FilePath + ".broken-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+                File.Move(FilePath, backup);
+                Console.WriteLine("壊れた設定を退避しました: {0}", backup);
+            }
+            catch
+            {
+                // 退避に失敗しても起動は続ける
+            }
+        }
+    }
+}

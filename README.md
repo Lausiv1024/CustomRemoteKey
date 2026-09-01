@@ -37,7 +37,7 @@ dotnet build Phone/Phone.csproj -t:InstallAndroidDependencies -f net10.0-android
 
 ## 現在の状況
 
-Goal.md の **Phase 3 まで完了**。
+Goal.md の **Phase 4 まで完了**。
 
 - Phase 0: TCP ソケット通信、Wi-Fi Direct、旧 BLE 実装（GATT ロールが逆向き）を削除。
   Shift-JIS 保存だったソースを UTF-8 に変換
@@ -52,12 +52,13 @@ Goal.md の **Phase 3 まで完了**。
   ボタン押下が PC に届き、PC からの通知がスマホに届く
 - Phase 3: GATT サーバを `CustomRemoteKey/Ble/` として本体に統合。
   スマホのボタンが profile/buttonId 付きで本体に届き、対応する Behaviour が発火する
+- Phase 4: Behaviour をデータと設定UIに分離し、設定を
+  `%AppData%\CustomRemoteKey\config.json` に永続化。スライダーを含むモデルに刷新
 
 **スマホのボタンを押すと PC 側でホットキーが実行される**ところまで動く。
 ボタンへの割り当ては PC の UI から行う (ボタンを選択 → モードで「ホットキー」→ キーを設定)。
 
 ただし以下はまだ無い。コード中の `TODO Phase N:` が該当箇所。
 
-- 設定の永続化 (再起動で消える) — Phase 4
 - ペアリング・認証・暗号化 (誰でも接続できる) — Phase 5
 - ボタン名やグリッドサイズのスマホへの同期 — Phase 6
