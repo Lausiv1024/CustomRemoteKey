@@ -36,8 +36,7 @@ namespace CustomRemoteKey
         /// <summary>
         /// press だけ届いて release が落ちるとキーが押しっぱなしになる。
         /// Control は WriteWithoutResponse (ACK なし) なので実際に起こりうる。
-        /// </summary>
-        /// <summary>
+        ///
         /// スマホは押しっぱなしの間 500ms ごとに press を再送してくる。
         /// それが 3 回続けて途切れたら release を取りこぼしたとみなす。
         /// キープアライブがあるので、正当な長押しを打ち切ることはない。
@@ -252,6 +251,26 @@ namespace CustomRemoteKey
             var button = GetControlButton(selectedButtonX, selectedButtonY);
             button.Content = ((TextBox) sender).Text;
             devices[currentDevice].ButtonName[currentProfileMode, selectedButtonX + selectedButtonY * 4] = (string)button.Content;
+        }
+
+        /// <summary>
+        /// ボタン名を入力して Enter で、そのボタンのラベルをスマホへ送る。
+        /// TODO Phase 6: 接続時やプロファイル構成の変更時に全ラベルを一括送信する
+        ///               (0x10〜0x12)。現状は Enter を押したものだけが反映される。
+        /// </summary>
+        private async void ProfName_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.Enter) return;
+            e.Handled = true;
+
+            if (NotSelected || currentDevice < 0) return;
+
+            int buttonId = selectedButtonX + selectedButtonY * ButtonCountX;
+            string label = devices[currentDevice].ButtonName[currentProfileMode, buttonId];
+
+            await ble.NotifyStateAsync(
+                CrkProtocol.ButtonLabel(currentProfileMode, buttonId, label));
+            Console.WriteLine("ラベル送信 {0}/{1}: {2}", currentProfileMode, buttonId, label);
         }
 
         private void Profiles_SelectionChanged(object sender, SelectionChangedEventArgs e)

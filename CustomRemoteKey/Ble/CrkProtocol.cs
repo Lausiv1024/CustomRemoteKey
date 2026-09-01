@@ -27,5 +27,42 @@ namespace CustomRemoteKey.Ble
         public const byte OpError = 0x14;
 
         public const int ProtocolVersion = 1;
+
+        /// <summary>
+        /// ラベルの最大バイト数。スマホ側は接続時に MTU 247 を要求するので余裕はあるが、
+        /// 交渉に失敗した場合に備えて控えめにしておく。
+        /// TODO Phase 6: これを超える長さはフラグメント分割して送る。
+        /// </summary>
+        public const int MaxLabelBytes = 64;
+
+        /// <summary>
+        /// State の ButtonLabel フレームを組み立てる。
+        ///   [0] opcode / [1] profile / [2] buttonId / [3..] UTF-8 のラベル
+        /// </summary>
+        public static byte[] ButtonLabel(int profile, int buttonId, string label)
+        {
+            byte[] text = EncodeLabel(label, MaxLabelBytes);
+            var payload = new byte[3 + text.Length];
+            payload[0] = OpButtonLabel;
+            payload[1] = (byte)profile;
+            payload[2] = (byte)buttonId;
+            Array.Copy(text, 0, payload, 3, text.Length);
+            return payload;
+        }
+
+        static byte[] EncodeLabel(string label, int maxBytes)
+        {
+            if (string.IsNullOrEmpty(label)) return new byte[0];
+
+            var encoding = System.Text.Encoding.UTF8;
+            if (encoding.GetByteCount(label) <= maxBytes)
+                return encoding.GetBytes(label);
+
+            // UTF-8 のマルチバイト文字の途中で切らないよう、文字単位で詰める
+            int chars = label.Length;
+            while (chars > 0 && encoding.GetByteCount(label.Substring(0, chars)) > maxBytes)
+                chars--;
+            return encoding.GetBytes(label.Substring(0, chars));
+        }
     }
 }

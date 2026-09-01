@@ -60,7 +60,7 @@
                 <ui:SimpleStackPanel Grid.Column="1" Margin="10" Spacing="10">
 
                     <TextBlock x:Name="ProfileName" Text="ボタン名"/>
-                    <TextBox x:Name="ProfName" Text="" TextChanged="ProfName_TextChanged"/>
+                    <TextBox x:Name="ProfName" Text="" TextChanged="ProfName_TextChanged" KeyDown="ProfName_KeyDown"/>
                     <TextBlock Text="モード選択"/>
                     <ComboBox Name="Profiles" HorizontalAlignment="Stretch" SelectedIndex="0" SelectionChanged="Profiles_SelectionChanged">
                         <ComboBoxItem Name="None" Content="なし"/>

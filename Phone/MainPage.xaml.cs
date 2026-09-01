@@ -19,6 +19,9 @@ namespace Phone
         readonly BleCentral _ble = new();
         readonly List<string> _logLines = new();
 
+        // PC から届いたボタンラベル。プロファイルを切り替えても正しく出せるよう保持する。
+        readonly Dictionary<(int Profile, int ButtonId), string> _labels = new();
+
         public static MainPage Instance { get; private set; }
 
         public MainPage()
@@ -61,9 +64,57 @@ namespace Phone
             ControlButtonDeck.Children.Add(slider);
 
             _ble.Log += AppendLog;
+            _ble.StateReceived += OnStateReceived;
 
             Instance = this;
         }
+
+        /// <summary>PC からの State 通知を処理する。</summary>
+        void OnStateReceived(byte[] data)
+        {
+            if (data.Length < 1) return;
+
+            switch (data[0])
+            {
+                case CrkProtocol.OpButtonLabel:
+                    // [0]=opcode [1]=profile [2]=buttonId [3..]=UTF-8 のラベル
+                    if (data.Length < 3) return;
+                    int profile = data[1];
+                    int buttonId = data[2];
+                    string label = data.Length > 3
+                        ? System.Text.Encoding.UTF8.GetString(data, 3, data.Length - 3)
+                        : string.Empty;
+
+                    _labels[(profile, buttonId)] = label;
+                    MainThread.BeginInvokeOnMainThread(() =>
+                    {
+                        if (profile == ProfileMode) ApplyLabel(buttonId, label);
+                    });
+                    break;
+
+                    //TODO Phase 6: 0x10/0x12 (レイアウト一括送信)、0x13 (プロファイル変更通知)、
+                    //              0x15/0x16 (スライダー) にも対応する
+            }
+        }
+
+        void ApplyLabel(int buttonId, string label)
+        {
+            var button = GetControlButtonById(buttonId);
+            if (button == null) return;
+
+            // ラベル未設定のボタンは、デバッグしやすいよう通し番号を出しておく
+            button.Text = string.IsNullOrEmpty(label) ? buttonId.ToString() : label;
+        }
+
+        /// <summary>プロファイル切り替え時に、そのプロファイルのラベルを貼り直す。</summary>
+        void RefreshLabels()
+        {
+            for (int i = 0; i < ButtonCountX * ButtonCountY; i++)
+                ApplyLabel(i, _labels.TryGetValue((ProfileMode, i), out var label) ? label : null);
+        }
+
+        Button GetControlButtonById(int buttonId) =>
+            GetControlButton(buttonId % ButtonCountX, buttonId / ButtonCountX);
 
         void AppendLog(string message)
         {
@@ -124,6 +175,7 @@ namespace Phone
             var button = sender as Button;
             ProfileMode = Grid.GetColumn(button);
             HapticFeedback.Default.Perform(HapticFeedbackType.LongPress);
+            RefreshLabels();
             await _ble.SendProfileChangeAsync(ProfileMode);
         }
 
