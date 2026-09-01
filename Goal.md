@@ -186,6 +186,14 @@ BLEリンクは平文のまま扱い、その上に独自のセキュアチャ�
 | MAC | `HMACSHA256` |
 | 定数時間比較 | `CryptographicOperations.FixedTimeEquals` |
 
+**Pixel 7a (Android 17) の実機で検証済み** (Phase 5a):
+`AesGcm.IsSupported=True` / ECDH+HKDF で双方が同じ鍵を導出 / AES-GCM の往復 OK。
+**AES-CBC + HMAC のフォールバックは不要**。
+
+なお `ECDiffieHellman.DeriveKeyFromHkdf` は存在しない。
+`DeriveRawSecretAgreement` で生の共有秘密を取り出し、`HKDF.DeriveKey` を明示的に掛ける。
+`DeriveKeyFromHash` 系は HKDF ではないので使わないこと。
+
 現行の「RSA-PKCS1v1.5 + AES-CBC + IV固定」は全廃する。
 
 ### 初回ペアリング
@@ -387,8 +395,6 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 - **Phase 9 — iOS動作確認**
 
 ## 未決事項
-- `AesGcm` がMAUIのAndroid/iOSランタイムで使えるか要検証（起動時に `AesGcm.IsSupported` を見る）。
-  使えなければAES-CBC + HMAC-SHA256のencrypt-then-MACに落とす。こちらは確実に動く。
 - ペアリングのOOB確認をQR主体にするか、6桁コード確認のみにするか。
   QRを主・6桁をフォールバックとする前提で書いているが、カメラ依存を嫌うなら6桁のみでも成立する。
 - **スライダーの割り当て先 (Phase 6 で確定)**
