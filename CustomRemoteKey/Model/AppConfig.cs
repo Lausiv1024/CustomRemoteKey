@@ -52,6 +52,18 @@ namespace CustomRemoteKey.Model
         [JsonIgnore]
         public int MaxRows => LargeGrid ? DefaultLayout.LargeMaxRows : DefaultLayout.MaxRows;
 
+        /// <summary>
+        /// このデバイスが今出している面 (Phase 6d)。実行時だけの状態なので保存しない。
+        ///
+        /// 6c までは PC が 1 つだけ持っていたので、**片方のスマホが面を切り替えると
+        /// もう片方の扱いまで変わっていた**。接続ごとに持たせて切り離す。
+        ///
+        /// 保存しないのは、次に繋いだときにどの面を出すかを決めるのはスマホ側で、
+        /// PC が覚えていると食い違うため。繋ぎ直せばスマホが 0x02 で教えてくる。
+        /// </summary>
+        [JsonIgnore]
+        public int ActiveProfile { get; set; }
+
         public List<ProfileConfig> Profiles { get; set; } = new List<ProfileConfig>();
 
         public static DeviceConfig CreateDefault(string name)

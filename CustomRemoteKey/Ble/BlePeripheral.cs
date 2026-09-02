@@ -12,15 +12,36 @@ namespace CustomRemoteKey.Ble
 {
     internal sealed class ButtonEventArgs : EventArgs
     {
+        /// <summary>
+        /// 送ってきたスマホのデバイスID (Phase 6d)。
+        /// **どのデバイスの設定で解決するかはこれで決める。**
+        /// UI で選んでいるデバイスとは限らない。
+        /// </summary>
+        public Guid DeviceId { get; }
+
         public int Profile { get; }
         public int ButtonId { get; }
         public bool Pressed { get; }
 
-        public ButtonEventArgs(int profile, int buttonId, bool pressed)
+        public ButtonEventArgs(Guid deviceId, int profile, int buttonId, bool pressed)
         {
+            DeviceId = deviceId;
             Profile = profile;
             ButtonId = buttonId;
             Pressed = pressed;
+        }
+    }
+
+    /// <summary>スマホからのプロファイル切り替え要求 (Phase 6d で送信元を持たせた)。</summary>
+    internal sealed class ProfileChangeEventArgs : EventArgs
+    {
+        public Guid DeviceId { get; }
+        public int Profile { get; }
+
+        public ProfileChangeEventArgs(Guid deviceId, int profile)
+        {
+            DeviceId = deviceId;
+            Profile = profile;
         }
     }
 
@@ -45,6 +66,9 @@ namespace CustomRemoteKey.Ble
     /// <summary>スマホから届いたスライダーの操作 (Phase 6c)。</summary>
     internal sealed class SliderEventArgs : EventArgs
     {
+        /// <summary>送ってきたスマホのデバイスID (Phase 6d)。</summary>
+        public Guid DeviceId { get; private set; }
+
         public int Profile { get; private set; }
         public int SliderId { get; private set; }
 
@@ -57,11 +81,19 @@ namespace CustomRemoteKey.Ble
         /// <summary>true なら相対値 (delta)、false なら絶対値。</summary>
         public bool IsDelta { get; private set; }
 
-        public static SliderEventArgs Absolute(int profile, int sliderId, byte value) =>
-            new SliderEventArgs { Profile = profile, SliderId = sliderId, Value = value, IsDelta = false };
+        public static SliderEventArgs Absolute(Guid deviceId, int profile, int sliderId, byte value) =>
+            new SliderEventArgs
+            {
+                DeviceId = deviceId, Profile = profile, SliderId = sliderId,
+                Value = value, IsDelta = false
+            };
 
-        public static SliderEventArgs Delta(int profile, int sliderId, sbyte delta) =>
-            new SliderEventArgs { Profile = profile, SliderId = sliderId, DeltaValue = delta, IsDelta = true };
+        public static SliderEventArgs Delta(Guid deviceId, int profile, int sliderId, sbyte delta) =>
+            new SliderEventArgs
+            {
+                DeviceId = deviceId, Profile = profile, SliderId = sliderId,
+                DeltaValue = delta, IsDelta = true
+            };
     }
 
     /// <summary>
@@ -168,7 +200,7 @@ namespace CustomRemoteKey.Ble
 
         /// <summary>セッションの確立に成功したとき。引数はスマホのデバイスID。</summary>
         public event EventHandler<Guid> SessionEstablished;
-        public event EventHandler<int> ProfileChangeRequested;
+        public event EventHandler<ProfileChangeEventArgs> ProfileChangeRequested;
 
         /// <summary>スマホでスライダーが動かされたとき (Phase 6c)。</summary>
         public event EventHandler<SliderEventArgs> SliderEvent;
@@ -176,32 +208,34 @@ namespace CustomRemoteKey.Ble
 
         /// <summary>
         /// スマホからレイアウトの再送を要求されたとき。接続確立ごとに必ず来る。
+        /// 引数は要求してきたスマホのデバイスID (Phase 6d)。
+        /// **そのデバイスの設定を、そのデバイスにだけ送ること。**
         /// </summary>
-        public event EventHandler LayoutRequested;
+        public event EventHandler<Guid> LayoutRequested;
 
         public bool IsRunning { get; private set; }
 
         /// <summary>
-        /// 認証済みの接続で実際に使える MTU (Phase 6a)。
-        /// 複数台つないでいたら**一番小さいものに合わせる**。全員に同じフレームを
-        /// 配るので、一番狭い相手に載らない長さは送れない。
-        /// 認証済みの接続が無ければ 0。
+        /// このデバイスへ送るときに実際に使える MTU (Phase 6a、6d で宛先ごとにした)。
+        ///
+        /// 6c までは「全員に同じフレームを配るので一番狭い相手に合わせる」値だった。
+        /// 6d で宛先を絞ったのでその前提が消え、**相手の MTU だけを見る**。
+        /// 同じデバイスの接続が複数残っていたら念のため小さい方に合わせる。
+        /// 該当する認証済みの接続が無ければ 0。
         /// </summary>
-        public int NegotiatedPduSize
+        public int PduSizeFor(Guid deviceId)
         {
-            get
+            int min = 0;
+            lock (_sessions)
             {
-                int min = 0;
-                lock (_sessions)
+                foreach (var session in _sessions.Values)
                 {
-                    foreach (var session in _sessions.Values)
-                    {
-                        if (!session.IsAuthenticated) continue;
-                        if (min == 0 || session.MaxPduSize < min) min = session.MaxPduSize;
-                    }
+                    if (!session.IsAuthenticated) continue;
+                    if (session.DeviceId != deviceId) continue;
+                    if (min == 0 || session.MaxPduSize < min) min = session.MaxPduSize;
                 }
-                return min;
             }
+            return min;
         }
 
         void Report(string message)
@@ -850,24 +884,28 @@ namespace CustomRemoteKey.Ble
                     return;
                 }
 
+                // Phase 6d: 「誰が送ってきたか」をイベントに載せる。認証を通っている
+                // 以上ここは必ず埋まっている (HELLO で名乗った ID)。
+                var from = session.DeviceId;
+
                 switch (data[0])
                 {
                     case CrkProtocol.OpButton:
-                        ButtonEvent?.Invoke(this, new ButtonEventArgs(data[1], data[2], data[3] == 1));
+                        ButtonEvent?.Invoke(this, new ButtonEventArgs(from, data[1], data[2], data[3] == 1));
                         break;
                     case CrkProtocol.OpProfile:
-                        ProfileChangeRequested?.Invoke(this, data[1]);
+                        ProfileChangeRequested?.Invoke(this, new ProfileChangeEventArgs(from, data[1]));
                         break;
                     case CrkProtocol.OpAnalog:
-                        SliderEvent?.Invoke(this, SliderEventArgs.Absolute(data[1], data[2], data[3]));
+                        SliderEvent?.Invoke(this, SliderEventArgs.Absolute(from, data[1], data[2], data[3]));
                         break;
                     case CrkProtocol.OpAnalogDelta:
                         // int8 として読む。2 の補数のまま送られてくる。
-                        SliderEvent?.Invoke(this, SliderEventArgs.Delta(data[1], data[2], unchecked((sbyte)data[3])));
+                        SliderEvent?.Invoke(this, SliderEventArgs.Delta(from, data[1], data[2], unchecked((sbyte)data[3])));
                         break;
                     case CrkProtocol.OpRequestLayout:
-                        Report("レイアウトの再送要求を受けました。");
-                        LayoutRequested?.Invoke(this, EventArgs.Empty);
+                        Report(string.Format("レイアウトの再送要求を受けました: {0}", from));
+                        LayoutRequested?.Invoke(this, from);
                         break;
                     default:
                         Report(string.Format("未対応の opcode: 0x{0:X2}", data[0]));
@@ -925,8 +963,16 @@ namespace CustomRemoteKey.Ble
         /// <summary>
         /// State を通知する。認証済みの接続にだけ、その接続の鍵で暗号化して送る。
         /// 未認証の相手には何も送らない。
+        ///
+        /// Phase 6d: **宛先は必須**。<paramref name="target"/> と名乗った ID が
+        /// 一致する接続にだけ送る。全員宛は用意していない。用意すると
+        /// 呼び出し側を読んだだけでは「どちらのつもりか」が分からなくなり、
+        /// 6c で起きた「無関係なスマホに他人の配置が届く」を繰り返すため。
+        ///
+        /// 相手が繋がっていなければ何も起きない (それで正しい。次に繋いだときに
+        /// レイアウトの再送要求が来る)。
         /// </summary>
-        public async Task NotifyStateAsync(byte[] payload)
+        public async Task NotifyStateAsync(byte[] payload, Guid target)
         {
             if (!IsRunning || _state == null) return;
 
@@ -934,6 +980,7 @@ namespace CustomRemoteKey.Ble
             {
                 ClientSession session;
                 if (!TryGetAuthenticatedSession(client.Session, out session)) continue;
+                if (session.DeviceId != target) continue;
 
                 byte[] frame;
                 lock (session.Gate)

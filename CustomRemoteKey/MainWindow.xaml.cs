@@ -55,8 +55,11 @@ namespace CustomRemoteKey
 
         // press したときの Behaviour インスタンスをそのまま覚えておく。
         // 押下中に割り当てが変わっても、release を取り違えない。
-        readonly Dictionary<(int Profile, int ButtonId), (DateTime At, ButtonBehaviour Behaviour)> pressedButtons =
-            new Dictionary<(int, int), (DateTime, ButtonBehaviour)>();
+        //
+        // Phase 6d: **キーにデバイスも含める。** 2 台が同じ面の同じボタンを押すと、
+        // デバイスを見ないキーでは衝突して片方の release がもう片方を解放してしまう。
+        readonly Dictionary<(Guid Device, int Profile, int ButtonId), (DateTime At, ButtonBehaviour Behaviour)> pressedButtons =
+            new Dictionary<(Guid, int, int), (DateTime, ButtonBehaviour)>();
         DispatcherTimer stuckKeyWatchdog;
 
         // 編集のたびに書き込むと重いので、少し待ってからまとめて保存する
@@ -300,7 +303,9 @@ namespace CustomRemoteKey
 
         void SwitchDevice(DeviceConfig device)
         {
-            ReleaseAllPressed();
+            // Phase 6d より前はここで押しっぱなしを解除していた。UI の選択で
+            // 入力の解決先が変わっていたため。今は入力を送信元で解決するので、
+            // 編集対象を変えても他のスマホが握っているキーには触らない。
             currentDevice = device;
             currentProfileMode = 0;
             selectedButtonId = -1;
@@ -436,8 +441,9 @@ namespace CustomRemoteKey
 
             bool truncated;
             var frame = CrkProtocol.SliderDef(currentProfileMode, sliderId, (byte)def.Mode,
-                                              def.Label ?? "", LabelBudget(), out truncated);
-            _ = ble.NotifyStateAsync(frame);
+                                              def.Label ?? "", LabelBudget(currentDevice.Id), out truncated);
+            // 編集しているデバイス宛。繋がっていなければ何も起きない。
+            _ = ble.NotifyStateAsync(frame, currentDevice.Id);
             Console.WriteLine("スライダー定義を送信 {0}/{1}: {2} ({3}){4}",
                 currentProfileMode, sliderId, def.Label,
                 def.Mode == SliderMode.Relative ? "相対" : "絶対",
@@ -461,16 +467,22 @@ namespace CustomRemoteKey
                               count, currentProfileMode + 1));
         }
 
-        /// <summary>スマホでスライダーが動かされたとき。動作の実行は Phase 6d。</summary>
+        /// <summary>スマホでスライダーが動かされたとき。動作の実行は Phase 6e。</summary>
         private void HandleSlider(Ble.SliderEventArgs e)
         {
-            if (currentDevice == null) return;
-            if (e.Profile < 0 || e.Profile >= currentDevice.Profiles.Count) return;
+            // Phase 6d: UI で選んでいるデバイスではなく、**送ってきたデバイス**で解決する。
+            var device = FindDevice(e.DeviceId);
+            if (device == null)
+            {
+                Console.WriteLine("Slider: 未登録のデバイスからの操作 {0}", e.DeviceId);
+                return;
+            }
+            if (e.Profile < 0 || e.Profile >= device.Profiles.Count) return;
 
-            var def = currentDevice.Profiles[e.Profile].SliderAt(e.SliderId);
+            var def = device.Profiles[e.Profile].SliderAt(e.SliderId);
             if (def == null)
             {
-                Console.WriteLine("Slider {0}/{1}: 未定義", e.Profile, e.SliderId);
+                Console.WriteLine("Slider {0}/{1}: 未定義 ({2})", e.Profile, e.SliderId, device.Name);
                 return;
             }
 
@@ -484,11 +496,13 @@ namespace CustomRemoteKey
                 return;
             }
 
-            //TODO Phase 6d: def.Behaviour に流す (音量・スクロール)
+            //TODO Phase 6e: def.Behaviour に流す (音量・スクロール)
             if (e.IsDelta)
-                Console.WriteLine("Slider {0}/{1} 相対: {2:+#;-#;0}", e.Profile, e.SliderId, e.DeltaValue);
+                Console.WriteLine("Slider {0} {1}/{2} 相対: {3:+#;-#;0}",
+                    device.Name, e.Profile, e.SliderId, e.DeltaValue);
             else
-                Console.WriteLine("Slider {0}/{1} 絶対: {2}", e.Profile, e.SliderId, e.Value);
+                Console.WriteLine("Slider {0} {1}/{2} 絶対: {3}",
+                    device.Name, e.Profile, e.SliderId, e.Value);
         }
 
         private void LargeGrid_Changed(object sender, RoutedEventArgs e)
@@ -523,7 +537,8 @@ namespace CustomRemoteKey
         /// </summary>
         void ApplyGridChange(int onlyProfile, string message)
         {
-            ReleaseAllPressed();
+            // 形が変わるのはこのデバイスだけなので、解除もこのデバイスに限る。
+            ReleaseAllPressed(currentDevice.Id);
 
             selectedButtonId = -1;
             BuildProfileButtons();
@@ -531,7 +546,7 @@ namespace CustomRemoteKey
 
             // スマホに新しい形を伝える。これが遅れるほど、
             // スマホが古い列数で押下を送ってくる窓が開く。
-            SendLayout(onlyProfile);
+            SendLayout(currentDevice.Id, onlyProfile);
 
             saveDebounce.Stop();
             SaveConfig();
@@ -584,10 +599,31 @@ namespace CustomRemoteKey
         // 設定の編集
         // ------------------------------------------------------------------
 
+        /// <summary>
+        /// PC の UI で面を選んだとき。
+        ///
+        /// Phase 6d: **これは「編集する面」を変えるだけで、スマホには何も起きない。**
+        /// なので <see cref="DeviceConfig.ActiveProfile"/> は動かさない。動かすと
+        /// 「スマホが今出している面」についての PC の認識が実際とずれ、
+        /// 6e で現在値 (0x15) を返すときに違う面のスライダー宛に送ってしまう。
+        /// PC から面を切り替えさせるのは 6f (0x13) の仕事。
+        /// </summary>
         private void OnProfileButtonClicked(object sender, RoutedEventArgs e)
         {
-            int index = Grid.GetColumn((Button)sender);
-            HandleProfileChange(index);
+            if (currentDevice == null) return;
+            SelectProfileInUi(Grid.GetColumn((Button)sender));
+        }
+
+        /// <summary>UI の表示を指定の面に切り替える。入力の解決には影響しない。</summary>
+        void SelectProfileInUi(int profile)
+        {
+            if (profile < 0 || profile >= currentDevice.Profiles.Count) return;
+
+            currentProfileMode = profile;
+            BuildGridSizeOptions();
+            selectedButtonId = -1;
+            BuildProfileButtons();
+            LoadProfile();
         }
 
         private void Profiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -639,8 +675,9 @@ namespace CustomRemoteKey
             string label = CurrentProfile.Find(selectedButtonId)?.Label ?? "";
             bool truncated;
             var frame = CrkProtocol.ButtonLabel(currentProfileMode, selectedButtonId, label,
-                                                LabelBudget(), out truncated);
-            await ble.NotifyStateAsync(frame);
+                                                LabelBudget(currentDevice.Id), out truncated);
+            // 編集しているデバイス宛。
+            await ble.NotifyStateAsync(frame, currentDevice.Id);
             Console.WriteLine("ラベル送信 {0}/{1}: {2}{3}", currentProfileMode, selectedButtonId, label,
                               truncated ? " (切り詰め)" : "");
         }
@@ -692,16 +729,15 @@ namespace CustomRemoteKey
                 var device = FindDevice(deviceId);
                 Console.WriteLine("[BLE] 認証済みの接続: {0}", device?.Name ?? deviceId.ToString());
             });
-            ble.ButtonEvent += (s, e) =>
-                Dispatcher.Invoke(() => HandleButton(e.Profile, e.ButtonId, e.Pressed));
-            ble.ProfileChangeRequested += (s, profile) =>
-                Dispatcher.Invoke(() => HandleProfileChange(profile));
+            ble.ButtonEvent += (s, e) => Dispatcher.Invoke(() => HandleButton(e));
+            ble.ProfileChangeRequested += (s, e) => Dispatcher.Invoke(() => HandleProfileChange(e));
             // レイアウトはスマホからの明示的な要求にだけ応える。
             // 購読の検知 (ClientSubscribed) では送らない。Phase 5c より前は
             // 取りこぼし対策として両方で送っていたが、購読は認証の前に済むので、
             // それだと未認証の相手にボタン名が渡ってしまう。要求は Control 経由なので
             // 認証を通らないと届かない。接続のたびの二重送信もこれで無くなる。
-            ble.LayoutRequested += (s, e) => SendLayout();
+            // Phase 6d: 要求してきたデバイスの設定を、そのデバイスにだけ返す。
+            ble.LayoutRequested += (s, deviceId) => SendLayout(deviceId);
             ble.SliderEvent += (s, e) => Dispatcher.Invoke(() => HandleSlider(e));
 
             stuckKeyWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
@@ -739,30 +775,40 @@ namespace CustomRemoteKey
         /// 空ラベルは送らずに帯域を節約し、代わりに LayoutBegin で
         /// スマホ側に一旦破棄させる。
         /// </summary>
+        /// <param name="target">
+        /// 送り先のデバイス (Phase 6d)。**そのデバイス自身の設定を送る。**
+        /// UI で選んでいるデバイスとは限らない。
+        /// </param>
         /// <param name="onlyProfile">
         /// 送る面。-1 なら全面。グリッドを変えたときは変えた面だけでよく、
         /// 10×10 を埋めると全面の送信に数秒かかるので絞れるようにしてある。
         /// </param>
-        void SendLayout(int onlyProfile = -1)
+        void SendLayout(Guid target, int onlyProfile = -1)
         {
             // 設定は UI スレッドで編集されるので、フレームの組み立てだけそちらで行い、
             // 送信は BLE のスレッドで続ける。
-            var frames = Dispatcher.Invoke(() => BuildLayoutFrames(onlyProfile));
-            _ = SendLayoutAsync(frames);
+            var frames = Dispatcher.Invoke(() => BuildLayoutFrames(target, onlyProfile));
+            _ = SendLayoutAsync(frames, target);
         }
 
-        private List<byte[]> BuildLayoutFrames(int onlyProfile = -1)
+        private List<byte[]> BuildLayoutFrames(Guid target, int onlyProfile = -1)
         {
             var frames = new List<byte[]>();
-            if (currentDevice == null) return frames;
 
-            int budget = LabelBudget();
+            var device = FindDevice(target);
+            if (device == null)
+            {
+                Console.WriteLine("レイアウトの送り先が未登録です: {0}", target);
+                return frames;
+            }
 
-            for (int p = 0; p < currentDevice.Profiles.Count; p++)
+            int budget = LabelBudget(target);
+
+            for (int p = 0; p < device.Profiles.Count; p++)
             {
                 if (onlyProfile >= 0 && p != onlyProfile) continue;
 
-                var profile = currentDevice.Profiles[p];
+                var profile = device.Profiles[p];
                 frames.Add(CrkProtocol.LayoutBegin(p, profile.Cols, profile.Rows, profile.SliderCount));
 
                 // グリッドの中だけを送る。外に出たボタンは設定には残っているが、
@@ -801,9 +847,9 @@ namespace CustomRemoteKey
         /// 接続が無いときは既定値のまま組む。どのみち送り先が無く、
         /// 次に繋がったときはレイアウトの再送要求で組み直される。
         /// </summary>
-        int LabelBudget()
+        int LabelBudget(Guid target)
         {
-            int pdu = ble.NegotiatedPduSize;
+            int pdu = ble.PduSizeFor(target);
             if (pdu <= 0) return CrkProtocol.MaxLabelBytes;
 
             int budget = CrkProtocol.LabelBudget(pdu);
@@ -814,22 +860,40 @@ namespace CustomRemoteKey
             return budget;
         }
 
-        private async System.Threading.Tasks.Task SendLayoutAsync(List<byte[]> frames)
+        private async System.Threading.Tasks.Task SendLayoutAsync(List<byte[]> frames, Guid target)
         {
-            foreach (var frame in frames)
-                await ble.NotifyStateAsync(frame);
+            if (frames.Count == 0) return;
 
-            Console.WriteLine("レイアウトを送信しました ({0} フレーム)", frames.Count);
+            foreach (var frame in frames)
+                await ble.NotifyStateAsync(frame, target);
+
+            Console.WriteLine("レイアウトを送信しました ({0} フレーム, 宛先 {1})",
+                frames.Count, FindDevice(target)?.Name ?? target.ToString());
         }
 
-        /// <summary>スマホから届いたボタンイベントを Behaviour に流す。UI スレッドで呼ぶこと。</summary>
-        private void HandleButton(int profile, int buttonId, bool pressed)
+        /// <summary>
+        /// スマホから届いたボタンイベントを Behaviour に流す。UI スレッドで呼ぶこと。
+        ///
+        /// Phase 6d: **UI で選んでいるデバイスではなく、送ってきたデバイスの設定で解決する。**
+        /// 6c までは currentDevice を見ていたので、別のスマホのボタンを押すと
+        /// 選択中デバイスのキーが OS に飛んでいた。
+        /// </summary>
+        private void HandleButton(Ble.ButtonEventArgs e)
         {
-            if (currentDevice == null) return;
-            if (profile < 0 || profile >= currentDevice.Profiles.Count) return;
+            var device = FindDevice(e.DeviceId);
+            if (device == null)
+            {
+                Console.WriteLine("Button: 未登録のデバイスからの入力 {0}", e.DeviceId);
+                return;
+            }
 
-            var target = currentDevice.Profiles[profile].Find(buttonId);
-            var key = (profile, buttonId);
+            int profile = e.Profile;
+            int buttonId = e.ButtonId;
+            bool pressed = e.Pressed;
+            if (profile < 0 || profile >= device.Profiles.Count) return;
+
+            var target = device.Profiles[profile].Find(buttonId);
+            var key = (e.DeviceId, profile, buttonId);
 
             if (target == null)
             {
@@ -837,7 +901,7 @@ namespace CustomRemoteKey
                 // 押しっぱなしの後始末が要るので下まで通す。
                 if (pressed)
                 {
-                    Console.WriteLine("Button {0}/{1}: 未割り当て", profile, buttonId);
+                    Console.WriteLine("Button {0} {1}/{2}: 未割り当て", device.Name, profile, buttonId);
                     return;
                 }
             }
@@ -854,7 +918,7 @@ namespace CustomRemoteKey
 
                 if (target.Behaviour == null)
                 {
-                    Console.WriteLine("Button {0}/{1}: Behaviour 未設定", profile, buttonId);
+                    Console.WriteLine("Button {0} {1}/{2}: Behaviour 未設定", device.Name, profile, buttonId);
                     return;
                 }
                 pressedButtons[key] = (DateTime.UtcNow, target.Behaviour);
@@ -872,20 +936,39 @@ namespace CustomRemoteKey
             }
         }
 
-        private void HandleProfileChange(int profile)
+        /// <summary>
+        /// スマホが面を切り替えたとき。
+        ///
+        /// Phase 6d: 面は**デバイスごとの実行時状態**として持つ。6c までは PC が
+        /// 1 つしか持っていなかったので、片方のスマホの切り替えでもう片方の扱いと
+        /// PC の UI の選択面まで動いていた。
+        /// </summary>
+        private void HandleProfileChange(Ble.ProfileChangeEventArgs e)
         {
-            if (currentDevice == null) return;
-            if (profile < 0 || profile >= currentDevice.Profiles.Count) return;
+            var device = FindDevice(e.DeviceId);
+            if (device == null)
+            {
+                Console.WriteLine("Profile: 未登録のデバイスからの要求 {0}", e.DeviceId);
+                return;
+            }
+            if (e.Profile < 0 || e.Profile >= device.Profiles.Count) return;
 
             // press 中に切り替わると release が別プロファイルに飛んでしまうので、
-            // 先に押しっぱなしを解除しておく。
-            ReleaseAllPressed();
+            // 先に押しっぱなしを解除しておく。**このデバイスのぶんだけ。**
+            ReleaseAllPressed(e.DeviceId);
 
-            currentProfileMode = profile;
-            BuildGridSizeOptions();
-            selectedButtonId = -1;
-            BuildProfileButtons();
-            LoadProfile();
+            device.ActiveProfile = e.Profile;
+
+            // UI が追従するのは、今編集しているデバイスのときだけ。
+            // 別のスマホの操作で編集中の面が動くと、操作を取られたように見える。
+            if (device != currentDevice)
+            {
+                Console.WriteLine("{0} がプロファイル {1} に切り替えました (UI は別デバイスを編集中)",
+                    device.Name, e.Profile + 1);
+                return;
+            }
+
+            SelectProfileInUi(e.Profile);
         }
 
         private void StuckKeyWatchdog_Tick(object sender, EventArgs e)
@@ -899,18 +982,29 @@ namespace CustomRemoteKey
 
             foreach (var entry in stuck)
             {
-                Console.WriteLine("Watchdog: {0}/{1} の release が届かないため強制解除",
-                    entry.Key.Profile, entry.Key.ButtonId);
+                Console.WriteLine("Watchdog: {0} {1}/{2} の release が届かないため強制解除",
+                    FindDevice(entry.Key.Device)?.Name ?? "?", entry.Key.Profile, entry.Key.ButtonId);
                 pressedButtons.Remove(entry.Key);
                 entry.Value.Behaviour.OnReleased();
             }
         }
 
-        private void ReleaseAllPressed()
+        /// <summary>
+        /// 押しっぱなしを解除する。
+        /// </summary>
+        /// <param name="onlyDevice">
+        /// 指定するとそのデバイスのぶんだけ解除する (Phase 6d)。
+        /// null なら全部。他のスマホが握っているキーまで巻き込まないよう、
+        /// 原因がデバイスに限られるときは必ず指定すること。
+        /// </param>
+        private void ReleaseAllPressed(Guid? onlyDevice = null)
         {
-            foreach (var entry in pressedButtons.Values.ToList())
-                entry.Behaviour.OnReleased();
-            pressedButtons.Clear();
+            foreach (var entry in pressedButtons.ToList())
+            {
+                if (onlyDevice.HasValue && entry.Key.Device != onlyDevice.Value) continue;
+                pressedButtons.Remove(entry.Key);
+                entry.Value.Behaviour.OnReleased();
+            }
         }
 
         // ------------------------------------------------------------------
