@@ -143,6 +143,22 @@ namespace CustomRemoteKey.Ble
         /// <summary>鍵とカウンタを触るときのロック。</summary>
         public object Gate { get; } = new object();
 
+        /// <summary>
+        /// この接続の Control を届いた順に処理するための鎖。
+        ///
+        /// WriteRequested は届いた順に上がってくるが、ハンドラが
+        /// <c>GetRequestAsync()</c> を待つ間に次のハンドラが走れてしまう。
+        /// 先に処理された方がカウンタを進めるので、**後から処理された古い方が
+        /// リプレイとして捨てられ、押下が握り潰される**。
+        ///
+        /// ハンドラに入った時点 (await をまたぐ前) でここに繋いでおけば、
+        /// どのスレッドで再開しても処理の順番は届いた順のままになる。
+        /// </summary>
+        public Task ControlChain { get; set; } = Task.CompletedTask;
+
+        /// <summary><see cref="ControlChain"/> を繋ぎ替えるときのロック。</summary>
+        public object ChainGate { get; } = new object();
+
         public void ResetKeys()
         {
             if (SessionKey != null) CryptographicOperations.ZeroMemory(SessionKey);
@@ -857,13 +873,24 @@ namespace CustomRemoteKey.Ble
             var gattSession = args.Session;
 
             var deferral = args.GetDeferral();
+
+            // **ここは await より前でなければならない。** この時点までは
+            // WriteRequested が届いた順に上がってくるので、順番を鎖に固定できる。
+            // 一度でも await を挟むと、その先の再開順はもう保証されない。
+            var ticket = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waitTurn = EnqueueControl(gattSession, ticket.Task);
+
             try
             {
                 var request = await args.GetRequestAsync();
+
                 var data = ToBytes(request.Value);
 
                 if (request.Option == GattWriteOption.WriteWithResponse)
                     request.Respond();
+
+                // 自分の番が来るまで待つ。カウンタを触るのはこの後だけ。
+                await waitTurn;
 
                 // Phase 5c: セッション確立を通していない接続からの書き込みは捨てる。
                 // 線の上には何も返さない (相手にヒントを与えない)。ログには残す。
@@ -918,7 +945,31 @@ namespace CustomRemoteKey.Ble
             }
             finally
             {
+                // **例外で抜けても必ず次を通す。** ここを漏らすと、その接続の
+                // Control が以後すべて止まる。
+                ticket.TrySetResult(true);
                 deferral.Complete();
+            }
+        }
+
+        /// <summary>
+        /// この接続の処理待ちの列に自分を繋ぎ、**一つ前が終わるのを待つ Task** を返す。
+        /// セッションがまだ無い接続 (認証前) は順番を気にする必要が無いので素通しする。
+        /// </summary>
+        Task EnqueueControl(GattSession gattSession, Task mine)
+        {
+            ClientSession session;
+            lock (_sessions)
+            {
+                if (!_sessions.TryGetValue(SessionKeyOf(gattSession), out session))
+                    return Task.CompletedTask;
+            }
+
+            lock (session.ChainGate)
+            {
+                var previous = session.ControlChain;
+                session.ControlChain = mine;
+                return previous;
             }
         }
 
