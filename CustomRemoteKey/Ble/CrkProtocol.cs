@@ -1,4 +1,5 @@
 ﻿using System;
+using CustomRemoteKey.Ble.Security;
 
 namespace CustomRemoteKey.Ble
 {
@@ -148,11 +149,36 @@ namespace CustomRemoteKey.Ble
         public const int ProtocolVersion = 1;
 
         /// <summary>
-        /// ラベルの最大バイト数。スマホ側は接続時に MTU 247 を要求するので余裕はあるが、
-        /// 交渉に失敗した場合に備えて控えめにしておく。
-        /// TODO Phase 6: これを超える長さはフラグメント分割して送る。
+        /// ラベルの最大バイト数。ボタンの見出しとして読める長さの上限であって、
+        /// 帯域の都合ではない。実際に載る長さは MTU 次第で更に縮む
+        /// (<see cref="LabelBudget"/> 参照)。
         /// </summary>
         public const int MaxLabelBytes = 64;
+
+        /// <summary>ATT の通知ヘッダ。Notify に載る本体は MTU からこれを引いた分。</summary>
+        public const int NotifyHeaderBytes = 3;
+
+        /// <summary>ButtonLabel のヘッダ (opcode + profile + buttonId)。</summary>
+        public const int ButtonLabelHeaderBytes = 3;
+
+        /// <summary>
+        /// <see cref="MaxLabelBytes"/> のラベルを丸ごと載せるのに必要な MTU。
+        ///
+        /// 3 (ATT) + 24 (GCM のカウンタ8 + タグ16) + 3 (ラベルのヘッダ) + 64 = 94。
+        /// 要求している MTU は 247、Pixel 7a の実測は 517 なので通常は余裕がある。
+        /// これを下回る接続は実機で一度も見ていない。見かけたらフラグメント分割の
+        /// 実装を検討する (Goal.md「Phase 6 の仕様」参照)。
+        /// </summary>
+        public const int PduForFullLabel =
+            NotifyHeaderBytes + CrkCrypto.FrameOverhead + ButtonLabelHeaderBytes + MaxLabelBytes;
+
+        /// <summary>
+        /// 交渉済みの MTU から、ラベルに使えるバイト数を求める。
+        /// 負になることもある (MTU 23 では GCM のオーバヘッドすら載らない)。
+        /// </summary>
+        public static int LabelBudget(int maxPduSize) =>
+            Math.Min(MaxLabelBytes,
+                     maxPduSize - NotifyHeaderBytes - CrkCrypto.FrameOverhead - ButtonLabelHeaderBytes);
 
         /// <summary>
         /// レイアウト送信の開始。スマホ側はこれを受けたら該当プロファイルの
@@ -171,24 +197,44 @@ namespace CustomRemoteKey.Ble
         /// State の ButtonLabel フレームを組み立てる。
         ///   [0] opcode / [1] profile / [2] buttonId / [3..] UTF-8 のラベル
         /// </summary>
-        public static byte[] ButtonLabel(int profile, int buttonId, string label)
+        public static byte[] ButtonLabel(int profile, int buttonId, string label) =>
+            ButtonLabel(profile, buttonId, label, MaxLabelBytes, out _);
+
+        /// <summary>
+        /// 載る長さを指定してラベルフレームを組み立てる。
+        /// 切り詰めたかどうかを返すので、呼び出し側はログに出せる
+        /// (黙って短くなると「PC で設定したのにスマホの表示が違う」で悩むことになる)。
+        /// </summary>
+        public static byte[] ButtonLabel(int profile, int buttonId, string label,
+                                         int maxLabelBytes, out bool truncated)
         {
-            byte[] text = EncodeLabel(label, MaxLabelBytes);
-            var payload = new byte[3 + text.Length];
+            byte[] text = EncodeLabel(label, maxLabelBytes, out truncated);
+            var payload = new byte[ButtonLabelHeaderBytes + text.Length];
             payload[0] = OpButtonLabel;
             payload[1] = (byte)profile;
             payload[2] = (byte)buttonId;
-            Array.Copy(text, 0, payload, 3, text.Length);
+            Array.Copy(text, 0, payload, ButtonLabelHeaderBytes, text.Length);
             return payload;
         }
 
-        static byte[] EncodeLabel(string label, int maxBytes)
+        static byte[] EncodeLabel(string label, int maxBytes, out bool truncated)
         {
+            truncated = false;
             if (string.IsNullOrEmpty(label)) return new byte[0];
+
+            // MTU が極端に小さいと予算が 0 以下になる。ラベルは諦めるが、
+            // フレーム自体は送る (スマホ側は通し番号を出す)。
+            if (maxBytes <= 0)
+            {
+                truncated = true;
+                return new byte[0];
+            }
 
             var encoding = System.Text.Encoding.UTF8;
             if (encoding.GetByteCount(label) <= maxBytes)
                 return encoding.GetBytes(label);
+
+            truncated = true;
 
             // UTF-8 のマルチバイト文字の途中で切らないよう、文字単位で詰める
             int chars = label.Length;

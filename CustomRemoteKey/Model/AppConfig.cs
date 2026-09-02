@@ -70,11 +70,20 @@ namespace CustomRemoteKey.Model
             return profile;
         }
 
-        /// <summary>Buttons の要素数を Cols*Rows に合わせる。グリッド変更時にも使う。</summary>
+        /// <summary>
+        /// Buttons の要素数を Cols*Rows に合わせる。グリッド変更時にも使う。
+        ///
+        /// **グリッドサイズの範囲を守るのはここ (PC が唯一の情報源)。**
+        /// BLE 上の buttonId は row*cols+col なので、スマホ側で列数を丸めると
+        /// 対応がずれて別のボタンが発火する。丸めるなら送り出す前にやる。
+        /// </summary>
         public void EnsureSize()
         {
             Buttons ??= new List<ButtonConfig>();
             Sliders ??= new List<SliderConfig>();
+
+            Cols = Math.Clamp(Cols, DefaultLayout.MinCols, DefaultLayout.MaxCols);
+            Rows = Math.Clamp(Rows, DefaultLayout.MinRows, DefaultLayout.MaxRows);
 
             while (Buttons.Count < ButtonCount) Buttons.Add(new ButtonConfig());
             if (Buttons.Count > ButtonCount) Buttons.RemoveRange(ButtonCount, Buttons.Count - ButtonCount);
@@ -112,5 +121,12 @@ namespace CustomRemoteKey.Model
         public const int ProfileCount = 6;
         public const int Cols = 4;
         public const int Rows = 5;
+
+        // グリッドサイズの範囲 (Goal.md「Phase 6 の仕様」)。
+        // 上限はスマホの画面幅で押せる大きさの目安で、6b で実機を触って詰める。
+        public const int MinCols = 1;
+        public const int MaxCols = 6;
+        public const int MinRows = 1;
+        public const int MaxRows = 8;
     }
 }

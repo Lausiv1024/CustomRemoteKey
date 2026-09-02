@@ -404,8 +404,12 @@ namespace CustomRemoteKey
             if (NotSelected) return;
 
             string label = CurrentProfile.ButtonAt(selectedButtonId)?.Label ?? "";
-            await ble.NotifyStateAsync(CrkProtocol.ButtonLabel(currentProfileMode, selectedButtonId, label));
-            Console.WriteLine("ラベル送信 {0}/{1}: {2}", currentProfileMode, selectedButtonId, label);
+            bool truncated;
+            var frame = CrkProtocol.ButtonLabel(currentProfileMode, selectedButtonId, label,
+                                                LabelBudget(), out truncated);
+            await ble.NotifyStateAsync(frame);
+            Console.WriteLine("ラベル送信 {0}/{1}: {2}{3}", currentProfileMode, selectedButtonId, label,
+                              truncated ? " (切り詰め)" : "");
         }
 
         internal void MarkConfigDirty()
@@ -514,6 +518,8 @@ namespace CustomRemoteKey
             var frames = new List<byte[]>();
             if (currentDevice == null) return frames;
 
+            int budget = LabelBudget();
+
             for (int p = 0; p < currentDevice.Profiles.Count; p++)
             {
                 var profile = currentDevice.Profiles[p];
@@ -523,12 +529,36 @@ namespace CustomRemoteKey
                 {
                     string label = profile.Buttons[id].Label;
                     if (string.IsNullOrEmpty(label)) continue;
-                    frames.Add(CrkProtocol.ButtonLabel(p, id, label));
+
+                    bool truncated;
+                    frames.Add(CrkProtocol.ButtonLabel(p, id, label, budget, out truncated));
+                    if (truncated)
+                        Console.WriteLine("ラベルを {0} バイトに切り詰めました: {1}/{2} \"{3}\"",
+                                          Math.Max(budget, 0), p, id, label);
                 }
 
                 frames.Add(CrkProtocol.LayoutEnd(p));
             }
             return frames;
+        }
+
+        /// <summary>
+        /// ラベルに使えるバイト数 (Phase 6a)。MTU 交渉の結果で変わる。
+        ///
+        /// 接続が無いときは既定値のまま組む。どのみち送り先が無く、
+        /// 次に繋がったときはレイアウトの再送要求で組み直される。
+        /// </summary>
+        int LabelBudget()
+        {
+            int pdu = ble.NegotiatedPduSize;
+            if (pdu <= 0) return CrkProtocol.MaxLabelBytes;
+
+            int budget = CrkProtocol.LabelBudget(pdu);
+            if (budget < CrkProtocol.MaxLabelBytes)
+                Console.WriteLine(
+                    "MTU が小さいためラベルを {0} バイトに制限します (MaxPduSize={1}, 必要={2})",
+                    Math.Max(budget, 0), pdu, CrkProtocol.PduForFullLabel);
+            return budget;
         }
 
         private async System.Threading.Tasks.Task SendLayoutAsync(List<byte[]> frames)

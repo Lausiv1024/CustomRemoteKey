@@ -71,6 +71,12 @@ namespace CustomRemoteKey.Ble
         public bool Watched { get; set; }
 
         /// <summary>
+        /// この接続で交渉できた MTU (Phase 6a)。State に載る長さがこれで決まる。
+        /// 既定の 23 は「交渉前」を表す。スマホは接続直後に 247 を要求する。
+        /// </summary>
+        public int MaxPduSize { get; set; } = 23;
+
+        /// <summary>
         /// 次に State を送るときのカウンタ。送信のたびに増やす。
         /// **同じセッション鍵で同じ値を二度使うと GCM が破れる**ので、
         /// 増やすところと暗号化するところは必ず <see cref="Gate"/> の中で行う。
@@ -149,6 +155,29 @@ namespace CustomRemoteKey.Ble
         public event EventHandler LayoutRequested;
 
         public bool IsRunning { get; private set; }
+
+        /// <summary>
+        /// 認証済みの接続で実際に使える MTU (Phase 6a)。
+        /// 複数台つないでいたら**一番小さいものに合わせる**。全員に同じフレームを
+        /// 配るので、一番狭い相手に載らない長さは送れない。
+        /// 認証済みの接続が無ければ 0。
+        /// </summary>
+        public int NegotiatedPduSize
+        {
+            get
+            {
+                int min = 0;
+                lock (_sessions)
+                {
+                    foreach (var session in _sessions.Values)
+                    {
+                        if (!session.IsAuthenticated) continue;
+                        if (min == 0 || session.MaxPduSize < min) min = session.MaxPduSize;
+                    }
+                }
+                return min;
+            }
+        }
 
         void Report(string message)
         {
@@ -544,6 +573,14 @@ namespace CustomRemoteKey.Ble
             }
 
             Report(string.Format("セッションを確立しました: {0}", session.DeviceId));
+
+            // MTU はラベルの長さを決める。小さいと黙って切り詰まるので必ず出す。
+            int budget = CrkProtocol.LabelBudget(session.MaxPduSize);
+            Report(string.Format("MTU={0} (ラベルに使えるのは {1} バイト){2}",
+                session.MaxPduSize, Math.Max(budget, 0),
+                session.MaxPduSize < CrkProtocol.PduForFullLabel
+                    ? string.Format(" ※ {0} 未満です", CrkProtocol.PduForFullLabel)
+                    : ""));
             await NotifyAuthAsync(CrkProtocol.Accept(serverMac), gattSession);
             SessionEstablished?.Invoke(this, session.DeviceId);
         }
@@ -615,7 +652,12 @@ namespace CustomRemoteKey.Ble
             {
                 session.Watched = true;
                 gattSession.SessionStatusChanged += OnGattSessionStatusChanged;
+
+                // MTU はスマホ側が接続直後に広げる。後から変わることもあるので追う。
+                gattSession.MaxPduSizeChanged += OnMaxPduSizeChanged;
             }
+
+            if (gattSession != null) session.MaxPduSize = gattSession.MaxPduSize;
 
             return session;
         }
@@ -643,6 +685,18 @@ namespace CustomRemoteKey.Ble
                 Report(string.Format("削除されたデバイスのセッションを {0} 件打ち切りました。", revoked));
         }
 
+        void OnMaxPduSizeChanged(GattSession sender, object args)
+        {
+            ClientSession session;
+            lock (_sessions)
+            {
+                if (!_sessions.TryGetValue(SessionKeyOf(sender), out session)) return;
+            }
+
+            session.MaxPduSize = sender.MaxPduSize;
+            Report(string.Format("MTU が変わりました: {0}", session.MaxPduSize));
+        }
+
         void OnGattSessionStatusChanged(GattSession sender, GattSessionStatusChangedEventArgs args)
         {
             if (args.Status != GattSessionStatus.Closed) return;
@@ -657,6 +711,7 @@ namespace CustomRemoteKey.Ble
 
             lock (session.Gate) session.ResetKeys();
             sender.SessionStatusChanged -= OnGattSessionStatusChanged;
+            sender.MaxPduSizeChanged -= OnMaxPduSizeChanged;
             Report("接続が切れたのでセッションを破棄しました。");
         }
 

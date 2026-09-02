@@ -9,11 +9,32 @@ namespace Phone
         bool[,] hapticCooldown;
         private const int ProfileCount = 6;
 
-        //TODO Phase 6: グリッドサイズはプロファイルごとに可変。
-        //              Info / State (0x10) で PC から受け取った cols, rows で組み立てる。
-        //              それまでの暫定値として既定の 4x5 を使う。
-        private const int ButtonCountX = 4;
-        private const int ButtonCountY = 5;
+        // グリッドサイズの許容範囲 (Goal.md「Phase 6 の仕様」)。
+        // 範囲を守るのは PC 側 (ProfileConfig.EnsureSize)。ここは保険。
+        private const int MinCols = 1, MaxCols = 6;
+        private const int MinRows = 1, MaxRows = 8;
+
+        // PC から 0x10 が来るまでの暫定値。接続すればすぐ上書きされる。
+        private const int DefaultCols = 4;
+        private const int DefaultRows = 5;
+
+        // 今画面に出ているグリッド。
+        int _cols = DefaultCols;
+        int _rows = DefaultRows;
+
+        // PC から届いたレイアウト。プロファイルを切り替えたときに引き直す。
+        // sliderCount は 6c で使う (今は受け取るだけ)。
+        readonly Dictionary<int, (int Cols, int Rows, int SliderCount)> _layouts = new();
+
+        /// <summary>
+        /// 押下中のボタン。押した時点のプロファイルとIDを覚えておく。
+        ///
+        /// グリッドを組み直すとボタンの実体ごと消えるので Released が飛ばない。
+        /// 押しっぱなしのまま消すと **PC 側でキーが押しっぱなしになる**ので、
+        /// 組み直す前にここから release を送る。
+        /// プロファイルを切り替えてから指を離した場合も、押した側へ release が行く。
+        /// </summary>
+        readonly Dictionary<Button, (int Profile, int ButtonId)> _held = new();
 
         private int ProfileMode = 0;
 
@@ -46,11 +67,58 @@ namespace Phone
                 ProfileSelect.Children.Add(but);
             }
 
-            hapticCooldown = new bool[ButtonCountX, ButtonCountY];
+            BuildDeck(DefaultCols, DefaultRows);
 
-            for (int i = 0; i < ButtonCountX; i++) ControlButtonDeck.AddColumnDefinition(new ColumnDefinition());
-            for (int i = 0; i < ButtonCountY + 1; i++) ControlButtonDeck.AddRowDefinition(new RowDefinition());
-            for (int i = 0; i < ButtonCountX * ButtonCountY; i++)
+            // スライダーは 6c でここに生える。0x10 の sliderCount で本数が決まるので、
+            // 見た目の場所取りも含めてそのときに入れる。
+
+            _ble.Log += AppendLog;
+            _ble.StateReceived += OnStateReceived;
+
+            Instance = this;
+        }
+
+        /// <summary>
+        /// ボタングリッドを組み直す (Phase 6a)。UI スレッドで呼ぶこと。
+        /// 同じサイズなら何もしないので、レイアウトが来るたびに呼んでよい。
+        /// </summary>
+        void BuildDeck(int cols, int rows)
+        {
+            // **列数は丸めない。** buttonId = row*cols+col なので、PC と違う列数で
+            // 組むと押したボタンと違うキーが発火する。狭くて押しにくくても、
+            // 間違ったキーを送るよりましなので PC の言うとおりに組む。
+            int wantCols = Math.Max(cols, MinCols);
+
+            // 行は丸めても id の対応は変わらない (見えなくなるだけ) ので、
+            // 画面からあふれる分は切る。
+            int wantRows = Math.Clamp(rows, MinRows, MaxRows);
+
+            if (wantCols > MaxCols)
+                AppendLog($"列が多すぎます ({wantCols})。押しにくいので PC 側で減らしてください。");
+            if (wantRows != rows)
+                AppendLog($"行が範囲外です ({rows})。{wantRows} 行に切り詰めました。");
+
+            // 中身があって同じサイズなら組み直さない。押下中のボタンを
+            // 無駄に release してしまうため。
+            if (wantCols == _cols && wantRows == _rows && ControlButtonDeck.Children.Count > 0)
+                return;
+
+            ReleaseHeldButtons();
+
+            _cols = wantCols;
+            _rows = wantRows;
+            hapticCooldown = new bool[_cols, _rows];
+
+            ControlButtonDeck.Children.Clear();
+            ControlButtonDeck.ColumnDefinitions.Clear();
+            ControlButtonDeck.RowDefinitions.Clear();
+
+            for (int i = 0; i < _cols; i++)
+                ControlButtonDeck.ColumnDefinitions.Add(new ColumnDefinition());
+            for (int i = 0; i < _rows; i++)
+                ControlButtonDeck.RowDefinitions.Add(new RowDefinition());
+
+            for (int i = 0; i < _cols * _rows; i++)
             {
                 var button = new Button();
 
@@ -58,22 +126,35 @@ namespace Phone
                 button.Margin = new Thickness(6);
                 button.Released += ControlButtonUp;
                 button.Pressed += ControlButtonDown;
-                Grid.SetColumn(button, i % ButtonCountX);
-                Grid.SetRow(button, i / ButtonCountX);
+                Grid.SetColumn(button, i % _cols);
+                Grid.SetRow(button, i / _cols);
                 ControlButtonDeck.Children.Add(button);
             }
+        }
 
-            //TODO 未決: アナログ入力をプロトコルに含めるか決まっていない (Control opcode 0x03)
-            Slider slider = new Slider();
-            slider.Margin = new Thickness(10);
-            Grid.SetRow(slider, ButtonCountY);
-            Grid.SetColumnSpan(slider, ButtonCountX);
-            ControlButtonDeck.Children.Add(slider);
+        /// <summary>
+        /// 押下中のボタンを全て release する。グリッドを組み直す直前に呼ぶ。
+        /// これを飛ばすと PC 側でキーが押しっぱなしになる。
+        /// </summary>
+        void ReleaseHeldButtons()
+        {
+            if (_held.Count == 0) return;
 
-            _ble.Log += AppendLog;
-            _ble.StateReceived += OnStateReceived;
+            var pressed = _held.Values.ToArray();
+            _held.Clear();
 
-            Instance = this;
+            AppendLog($"グリッドを組み直すので {pressed.Length} 個を release します。");
+            foreach (var p in pressed)
+                _ = _ble.SendButtonAsync(p.Profile, p.ButtonId, pressed: false);
+        }
+
+        /// <summary>今のプロファイルのレイアウトを画面に反映する。UI スレッドで呼ぶこと。</summary>
+        void ApplyLayoutForCurrentProfile()
+        {
+            if (_layouts.TryGetValue(ProfileMode, out var layout))
+                BuildDeck(layout.Cols, layout.Rows);
+
+            RefreshLabels();
         }
 
         /// <summary>PC からの State 通知を処理する。</summary>
@@ -91,8 +172,15 @@ namespace Phone
                     int begin = data[1];
                     foreach (var key in _labels.Keys.Where(k => k.Profile == begin).ToList())
                         _labels.Remove(key);
-                    //TODO Phase 6: data[2]=cols, data[3]=rows, data[4]=sliderCount で
-                    //              グリッドとスライダーを組み直す
+
+                    if (data.Length < 5) break;
+
+                    // ラベル (0x11) が来る前に組み直しておく。後だと貼る先が無い。
+                    _layouts[begin] = (data[2], data[3], data[4]);
+                    MainThread.BeginInvokeOnMainThread(() =>
+                    {
+                        if (begin == ProfileMode) BuildDeck(data[2], data[3]);
+                    });
                     break;
 
                 case CrkProtocol.OpLayoutEnd:
@@ -100,7 +188,7 @@ namespace Phone
                     int end = data[1];
                     MainThread.BeginInvokeOnMainThread(() =>
                     {
-                        if (end == ProfileMode) RefreshLabels();
+                        if (end == ProfileMode) ApplyLayoutForCurrentProfile();
                     });
                     break;
 
@@ -120,8 +208,8 @@ namespace Phone
                     });
                     break;
 
-                    //TODO Phase 6: 0x10/0x12 (レイアウト一括送信)、0x13 (プロファイル変更通知)、
-                    //              0x15/0x16 (スライダー) にも対応する
+                    //TODO Phase 6: 0x13 (プロファイル変更通知) は 6e、
+                    //              0x15/0x16 (スライダー) は 6c で対応する
             }
         }
 
@@ -137,12 +225,12 @@ namespace Phone
         /// <summary>プロファイル切り替え時に、そのプロファイルのラベルを貼り直す。</summary>
         void RefreshLabels()
         {
-            for (int i = 0; i < ButtonCountX * ButtonCountY; i++)
+            for (int i = 0; i < _cols * _rows; i++)
                 ApplyLabel(i, _labels.TryGetValue((ProfileMode, i), out var label) ? label : null);
         }
 
         Button GetControlButtonById(int buttonId) =>
-            GetControlButton(buttonId % ButtonCountX, buttonId / ButtonCountX);
+            GetControlButton(buttonId % _cols, buttonId / _cols);
 
         void AppendLog(string message)
         {
@@ -201,20 +289,22 @@ namespace Phone
 
         private Button GetControlButton(int column, int row)
         {
-            if (row >= ButtonCountY || column >= ButtonCountX) return null;
-            return ControlButtonDeck.Children.Cast<Button>()
+            if (row >= _rows || column >= _cols) return null;
+            return ControlButtonDeck.Children.OfType<Button>()
                 .Where(b => Grid.GetRow(b) == row && Grid.GetColumn(b) == column).FirstOrDefault();
         }
 
-        static int ButtonIdOf(Button button) =>
-            Grid.GetRow(button) * ButtonCountX + Grid.GetColumn(button);
+        int ButtonIdOf(Button button) =>
+            Grid.GetRow(button) * _cols + Grid.GetColumn(button);
 
         private async void OnProfileButtonPressed(object sender, EventArgs e)
         {
             var button = sender as Button;
             ProfileMode = Grid.GetColumn(button);
             HapticFeedback.Default.Perform(HapticFeedbackType.LongPress);
-            RefreshLabels();
+
+            // 面ごとにグリッドサイズが違うことがあるので、ラベルだけでなく形も貼り直す。
+            ApplyLayoutForCurrentProfile();
             await _ble.SendProfileChangeAsync(ProfileMode);
         }
 
@@ -222,20 +312,51 @@ namespace Phone
         {
             HapticFeedback.Default.Perform(HapticFeedbackType.LongPress);
             Button button = (Button)sender;
-            await _ble.SendButtonAsync(ProfileMode, ButtonIdOf(button), pressed: true);
 
-            hapticCooldown[Grid.GetColumn(button), Grid.GetRow(button)] = true;
+            int buttonId = ButtonIdOf(button);
+            _held[button] = (ProfileMode, buttonId);
+            await _ble.SendButtonAsync(ProfileMode, buttonId, pressed: true);
+
+            // 待っている間にグリッドが組み直されると配列ごと差し替わるので、
+            // 押した時点の配列を掴んでおく。
+            var cooldown = hapticCooldown;
+            int col = Grid.GetColumn(button), row = Grid.GetRow(button);
+
+            SetCooldown(cooldown, col, row, true);
             await Task.Delay(100);
-            hapticCooldown[Grid.GetColumn(button), Grid.GetRow(button)] = false;
+            SetCooldown(cooldown, col, row, false);
         }
 
         private async void ControlButtonUp(object sender, EventArgs e)
         {
             Button button = (Button)sender;
-            await _ble.SendButtonAsync(ProfileMode, ButtonIdOf(button), pressed: false);
 
-            if (!hapticCooldown[Grid.GetColumn(button), Grid.GetRow(button)])
+            // 押した時点のプロファイルへ返す。押している最中に面を切り替えると、
+            // 今の ProfileMode に送っては押した側のキーが残る。
+            //
+            // 記録が無いなら押していないボタンなので何も送らない。
+            // グリッドを組み直した直後、指を離した位置に**新しく生えたボタン**が
+            // Released を上げてくることがある (押されてはいない)。そのまま送ると
+            // 別の指が押している同じIDのボタンを横から離してしまう。
+            // 押していた分は組み直しの直前に ReleaseHeldButtons が送り終えている。
+            if (!_held.Remove(button, out var press)) return;
+
+            await _ble.SendButtonAsync(press.Profile, press.ButtonId, pressed: false);
+
+            if (!GetCooldown(hapticCooldown, Grid.GetColumn(button), Grid.GetRow(button)))
                 HapticFeedback.Default.Perform(HapticFeedbackType.Click);
+        }
+
+        static bool InRange(bool[,] map, int col, int row) =>
+            map != null && col >= 0 && row >= 0
+            && col < map.GetLength(0) && row < map.GetLength(1);
+
+        static bool GetCooldown(bool[,] map, int col, int row) =>
+            InRange(map, col, row) && map[col, row];
+
+        static void SetCooldown(bool[,] map, int col, int row, bool value)
+        {
+            if (InRange(map, col, row)) map[col, row] = value;
         }
 
         private async void ContentPage_Disappearing(object sender, EventArgs e)
