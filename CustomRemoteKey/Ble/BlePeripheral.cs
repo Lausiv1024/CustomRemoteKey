@@ -1,5 +1,8 @@
-﻿using System;
+﻿using CustomRemoteKey.Ble.Security;
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Threading.Tasks;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
@@ -40,11 +43,49 @@ namespace CustomRemoteKey.Ble
     }
 
     /// <summary>
+    /// 接続してきたスマホ 1 台分のセッション状態 (Phase 5c)。
+    ///
+    /// CONFIRM の検証が通るまで <see cref="IsAuthenticated"/> は false のままで、
+    /// その間の Control への書き込みはすべて捨てる。
+    /// </summary>
+    internal sealed class ClientSession
+    {
+        /// <summary>GattSession.DeviceId.Id。接続してきた相手を識別する。</summary>
+        public string Key { get; set; }
+
+        /// <summary>スマホが HELLO で名乗ったデバイスID。</summary>
+        public Guid DeviceId { get; set; }
+
+        public byte[] NonceClient { get; set; }
+        public byte[] NonceServer { get; set; }
+        public byte[] SessionKey { get; set; }
+        public bool IsAuthenticated { get; set; }
+
+        /// <summary>連続した認証失敗の回数。成功したら 0 に戻す。</summary>
+        public int Failures { get; set; }
+
+        /// <summary>失敗が続いたときの締め出し期限。</summary>
+        public DateTime BlockedUntil { get; set; }
+
+        /// <summary>切断を検知するために保持する。二重に購読しないよう印も持つ。</summary>
+        public bool Watched { get; set; }
+
+        public void ResetKeys()
+        {
+            if (SessionKey != null) CryptographicOperations.ZeroMemory(SessionKey);
+            SessionKey = null;
+            NonceClient = null;
+            NonceServer = null;
+            IsAuthenticated = false;
+        }
+    }
+
+    /// <summary>
     /// BLE の Peripheral (GATT サーバ)。スマホ (Central) からの接続を受ける。
     ///
     /// Phase 2a/2b のスパイクで検証した内容を本体に移植したもの。
-    /// Auth では Phase 5b のペアリングを扱う。
-    /// セッション確立 (5c) と Control/State の暗号化 (5d) はまだ。
+    /// Auth ではペアリング (5b) とセッション確立 (5c) を扱う。
+    /// Control/State の暗号化 (5d) はまだ。
     /// </summary>
     internal sealed class BlePeripheral
     {
@@ -60,21 +101,29 @@ namespace CustomRemoteKey.Ble
         /// </summary>
         Func<byte[], string, PairingResult> _pairingHandler;
 
+        /// <summary>
+        /// 接続中のスマホごとのセッション状態。GattSession.DeviceId.Id で引く。
+        /// BLE のイベントは任意のスレッドから来るので必ずロックして触る。
+        /// </summary>
+        readonly Dictionary<string, ClientSession> _sessions = new Dictionary<string, ClientSession>();
+
+        /// <summary>
+        /// デバイスIDから PairingKey を引く。設定ファイルを持っている MainWindow が渡す。
+        /// 見つからなければ null を返すこと。
+        /// </summary>
+        Func<Guid, byte[]> _pairingKeyResolver;
+
         /// <summary>この PC の BLE アドレス。ペアリング QR に載せる。</summary>
         public ulong BluetoothAddress { get; private set; }
 
         public bool IsPairing => _pairingHandler != null;
 
         public event EventHandler<ButtonEventArgs> ButtonEvent;
+
+        /// <summary>セッションの確立に成功したとき。引数はスマホのデバイスID。</summary>
+        public event EventHandler<Guid> SessionEstablished;
         public event EventHandler<int> ProfileChangeRequested;
         public event EventHandler<string> Log;
-
-        /// <summary>
-        /// スマホが State の通知を購読したとき。
-        /// ただし Windows はスマホの異常終了を検知できず、再購読でも発火しないことが
-        /// あるため、これだけに頼ってはいけない。確実なのは <see cref="LayoutRequested"/>。
-        /// </summary>
-        public event EventHandler ClientSubscribed;
 
         /// <summary>
         /// スマホからレイアウトの再送を要求されたとき。接続確立ごとに必ず来る。
@@ -170,8 +219,6 @@ namespace CustomRemoteKey.Ble
 
         async Task CreateCharacteristicsAsync(byte[] infoPayload)
         {
-            //TODO Phase 5c: セッション確立 (HELLO / CHALLENGE / CONFIRM / ACCEPT) を
-            //               ここに足す。現状はペアリング要求だけを扱う。
             _auth = await AddCharacteristicAsync(CrkProtocol.AuthUuid, "Auth",
                 new GattLocalCharacteristicParameters
                 {
@@ -200,10 +247,11 @@ namespace CustomRemoteKey.Ble
                 });
             _state.SubscribedClientsChanged += (sender, args) =>
             {
-                int count = sender.SubscribedClients.Count;
-                Report(string.Format("購読クライアント数: {0}", count));
-                if (count > 0)
-                    ClientSubscribed?.Invoke(this, EventArgs.Empty);
+                // 購読を検知してもレイアウトは送らない。購読は認証より前に済むので、
+                // ここで送ると未認証の相手にボタン名が渡ってしまう。
+                // Windows はスマホの異常終了を検知できず再購読でも発火しないので、
+                // どのみち接続の判定には使えない。診断のためにログだけ残す。
+                Report(string.Format("購読クライアント数: {0}", sender.SubscribedClients.Count));
             };
 
             // StaticValue は使わない。StaticValue にすると Windows の Bluetooth スタックが
@@ -248,6 +296,15 @@ namespace CustomRemoteKey.Ble
         }
 
         /// <summary>
+        /// デバイスIDから PairingKey を引く関数を差し込む。
+        /// これが無いとセッションは一切張れない (= Control も一切通らない)。
+        /// </summary>
+        public void SetPairingKeyResolver(Func<Guid, byte[]> resolver)
+        {
+            _pairingKeyResolver = resolver;
+        }
+
+        /// <summary>
         /// ペアリングの受け入れを開始する。ペアリング画面が開いている間だけ有効。
         /// ハンドラは (スマホの公開鍵, スマホが名乗った端末名) を受け取り、
         /// 受理するかどうかと採番したデバイスIDを返す。
@@ -268,6 +325,9 @@ namespace CustomRemoteKey.Ble
         async void OnAuthWriteRequested(GattLocalCharacteristic sender, GattWriteRequestedEventArgs args)
         {
             byte[] data = null;
+
+            // await をまたぐ前に取り出す。誰からの書き込みかはここでしか分からない。
+            var gattSession = args.Session;
 
             // 応答の Notify は deferral を閉じてから出す。書き込みの処理中に
             // 同じ characteristic へ通知を投げると、スタックの中で待ち合わせる恐れがある。
@@ -302,6 +362,12 @@ namespace CustomRemoteKey.Ble
                     case CrkProtocol.OpPairRequest:
                         await HandlePairRequestAsync(data);
                         break;
+                    case CrkProtocol.OpHello:
+                        await HandleHelloAsync(gattSession, data);
+                        break;
+                    case CrkProtocol.OpConfirm:
+                        await HandleConfirmAsync(gattSession, data);
+                        break;
                     default:
                         Report(string.Format("未対応の Auth opcode: 0x{0:X2}", data[0]));
                         break;
@@ -311,6 +377,220 @@ namespace CustomRemoteKey.Ble
             {
                 Report("Auth の処理で例外: " + ex.Message);
             }
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 5c: セッション確立
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// HELLO を受けて CHALLENGE を返す。ここではまだ認証済みにしない。
+        /// </summary>
+        async Task HandleHelloAsync(GattSession gattSession, byte[] data)
+        {
+            string key = SessionKeyOf(gattSession);
+            var session = GetOrCreateSession(key, gattSession);
+
+            if (IsBlocked(session))
+            {
+                Report("失敗が続いているため、セッション要求を受け付けません。");
+                await NotifyAuthAsync(CrkProtocol.AuthFail(CrkProtocol.AuthTooManyFailures), gattSession);
+                return;
+            }
+
+            if (data.Length != CrkProtocol.HelloLength)
+            {
+                Report(string.Format("HELLO の長さが不正です ({0} バイト)。", data.Length));
+                await RejectAsync(session, gattSession, CrkProtocol.AuthBadRequest);
+                return;
+            }
+
+            // 張り直しは常に 1 からやり直す。前のセッション鍵は必ず捨てる。
+            session.ResetKeys();
+
+            var idBytes = new byte[CrkProtocol.DeviceIdSize];
+            Array.Copy(data, 1, idBytes, 0, idBytes.Length);
+            var deviceId = new Guid(idBytes);
+
+            byte[] pairingKey = null;
+            try
+            {
+                pairingKey = _pairingKeyResolver?.Invoke(deviceId);
+            }
+            catch (Exception ex)
+            {
+                Report("PairingKey の取得で例外: " + ex.Message);
+            }
+
+            if (pairingKey == null)
+            {
+                Report(string.Format("知らないデバイスID からの HELLO です: {0}", deviceId));
+                await RejectAsync(session, gattSession, CrkProtocol.AuthUnknownDevice);
+                return;
+            }
+
+            var nonceClient = new byte[CrkProtocol.NonceSize];
+            Array.Copy(data, 1 + CrkProtocol.DeviceIdSize, nonceClient, 0, nonceClient.Length);
+            byte[] nonceServer = CrkCrypto.RandomBytes(CrkProtocol.NonceSize);
+
+            session.DeviceId = deviceId;
+            session.NonceClient = nonceClient;
+            session.NonceServer = nonceServer;
+            try
+            {
+                session.SessionKey = CrkCrypto.DeriveSessionKey(pairingKey, nonceClient, nonceServer);
+            }
+            finally
+            {
+                // 長期鍵はここで作った複製なので、用が済んだら消す。
+                CryptographicOperations.ZeroMemory(pairingKey);
+            }
+
+            Report(string.Format("HELLO を受信しました: {0} (接続 {1})", deviceId, key));
+            await NotifyAuthAsync(CrkProtocol.Challenge(nonceServer), gattSession);
+        }
+
+        /// <summary>
+        /// CONFIRM を検証し、通れば ACCEPT を返して Control を開放する。
+        /// </summary>
+        async Task HandleConfirmAsync(GattSession gattSession, byte[] data)
+        {
+            string key = SessionKeyOf(gattSession);
+
+            ClientSession session;
+            lock (_sessions)
+            {
+                _sessions.TryGetValue(key, out session);
+            }
+
+            if (session == null || session.SessionKey == null)
+            {
+                Report("HELLO を受けていない接続から CONFIRM が来ました。");
+                await NotifyAuthAsync(CrkProtocol.AuthFail(CrkProtocol.AuthNoSession), gattSession);
+                return;
+            }
+
+            if (IsBlocked(session))
+            {
+                await NotifyAuthAsync(CrkProtocol.AuthFail(CrkProtocol.AuthTooManyFailures), gattSession);
+                return;
+            }
+
+            if (data.Length != CrkProtocol.ConfirmLength)
+            {
+                Report(string.Format("CONFIRM の長さが不正です ({0} バイト)。", data.Length));
+                await RejectAsync(session, gattSession, CrkProtocol.AuthBadRequest);
+                return;
+            }
+
+            byte[] expected = CrkCrypto.ComputeConfirmMac(
+                session.SessionKey, "client", session.NonceClient, session.NonceServer);
+
+            var received = new byte[CrkProtocol.MacSize];
+            Array.Copy(data, 1, received, 0, received.Length);
+
+            // 比較は必ず定数時間で行う。1 バイトずつ合わせ込まれないようにするため。
+            if (!CrkCrypto.FixedTimeEquals(expected, received))
+            {
+                Report("CONFIRM の検証に失敗しました。");
+                await RejectAsync(session, gattSession, CrkProtocol.AuthMacMismatch);
+                return;
+            }
+
+            byte[] serverMac = CrkCrypto.ComputeConfirmMac(
+                session.SessionKey, "server", session.NonceClient, session.NonceServer);
+
+            session.IsAuthenticated = true;
+            session.Failures = 0;
+
+            Report(string.Format("セッションを確立しました: {0}", session.DeviceId));
+            await NotifyAuthAsync(CrkProtocol.Accept(serverMac), gattSession);
+            SessionEstablished?.Invoke(this, session.DeviceId);
+        }
+
+        /// <summary>
+        /// 失敗を数え、鍵を捨てて理由を返す。3 回続いたら 30 秒受け付けない。
+        ///
+        /// Windows には Peripheral 側から LE リンクを切る API が無いので、
+        /// Goal.md の「数回失敗したら接続を切る」は受け付けの停止で代替している。
+        /// </summary>
+        async Task RejectAsync(ClientSession session, GattSession gattSession, byte reason)
+        {
+            session.ResetKeys();
+            session.Failures++;
+
+            if (session.Failures >= CrkProtocol.MaxAuthFailures)
+            {
+                session.BlockedUntil = DateTime.UtcNow.AddSeconds(30);
+                Report(string.Format("認証の失敗が {0} 回続いたため、30 秒間受け付けません。", session.Failures));
+                reason = CrkProtocol.AuthTooManyFailures;
+            }
+
+            await NotifyAuthAsync(CrkProtocol.AuthFail(reason), gattSession);
+        }
+
+        static bool IsBlocked(ClientSession session) =>
+            session.BlockedUntil > DateTime.UtcNow;
+
+        /// <summary>
+        /// Control を受け付けてよい接続かどうか。HELLO/CONFIRM を通していない接続は false。
+        /// </summary>
+        bool IsAuthenticated(GattSession gattSession)
+        {
+            string key = SessionKeyOf(gattSession);
+            lock (_sessions)
+            {
+                ClientSession session;
+                return _sessions.TryGetValue(key, out session) && session.IsAuthenticated;
+            }
+        }
+
+        static string SessionKeyOf(GattSession gattSession)
+        {
+            // Session が取れないことは無いはずだが、取れなければ全員を同じ枠にまとめる。
+            // まとめても認証を通さない限り何も通らないので、緩くなることはない。
+            if (gattSession == null || gattSession.DeviceId == null) return "(unknown)";
+            return gattSession.DeviceId.Id;
+        }
+
+        ClientSession GetOrCreateSession(string key, GattSession gattSession)
+        {
+            ClientSession session;
+            lock (_sessions)
+            {
+                if (!_sessions.TryGetValue(key, out session))
+                {
+                    session = new ClientSession { Key = key };
+                    _sessions[key] = session;
+                }
+            }
+
+            // 切断されたらセッションを捨てる。捨てないと、同じアドレスを名乗る相手が
+            // 認証済みの状態をそのまま引き継げてしまう。
+            if (!session.Watched && gattSession != null)
+            {
+                session.Watched = true;
+                gattSession.SessionStatusChanged += OnGattSessionStatusChanged;
+            }
+
+            return session;
+        }
+
+        void OnGattSessionStatusChanged(GattSession sender, GattSessionStatusChangedEventArgs args)
+        {
+            if (args.Status != GattSessionStatus.Closed) return;
+
+            string key = SessionKeyOf(sender);
+            ClientSession session;
+            lock (_sessions)
+            {
+                if (!_sessions.TryGetValue(key, out session)) return;
+                _sessions.Remove(key);
+            }
+
+            session.ResetKeys();
+            sender.SessionStatusChanged -= OnGattSessionStatusChanged;
+            Report("接続が切れたのでセッションを破棄しました。");
         }
 
         async Task HandlePairRequestAsync(byte[] data)
@@ -358,13 +638,21 @@ namespace CustomRemoteKey.Ble
                 : CrkProtocol.PairResponse(result.Status));
         }
 
-        public async Task NotifyAuthAsync(byte[] payload)
+        /// <summary>
+        /// Auth の通知を出す。<paramref name="target"/> を渡すとその接続にだけ送る。
+        /// セッション確立のやり取りは相手ごとに違うので、必ず宛先を指定すること。
+        /// </summary>
+        public async Task NotifyAuthAsync(byte[] payload, GattSession target = null)
         {
             if (!IsRunning || _auth == null) return;
 
             try
             {
-                await _auth.NotifyValueAsync(ToBuffer(payload));
+                var client = target == null ? null : FindSubscribedClient(target);
+                if (client != null)
+                    await _auth.NotifyValueAsync(ToBuffer(payload), client);
+                else
+                    await _auth.NotifyValueAsync(ToBuffer(payload));
             }
             catch (Exception ex)
             {
@@ -372,8 +660,21 @@ namespace CustomRemoteKey.Ble
             }
         }
 
+        GattSubscribedClient FindSubscribedClient(GattSession target)
+        {
+            string key = SessionKeyOf(target);
+            foreach (var client in _auth.SubscribedClients)
+            {
+                if (SessionKeyOf(client.Session) == key) return client;
+            }
+            return null;
+        }
+
         async void OnControlWriteRequested(GattLocalCharacteristic sender, GattWriteRequestedEventArgs args)
         {
+            // await をまたぐ前に取り出す。
+            var gattSession = args.Session;
+
             var deferral = args.GetDeferral();
             try
             {
@@ -382,6 +683,14 @@ namespace CustomRemoteKey.Ble
 
                 if (request.Option == GattWriteOption.WriteWithResponse)
                     request.Respond();
+
+                // Phase 5c: セッション確立を通していない接続からの書き込みは捨てる。
+                // 線の上には何も返さない (相手にヒントを与えない)。ログには残す。
+                if (!IsAuthenticated(gattSession))
+                {
+                    Report("未認証の接続からの Control を破棄しました。");
+                    return;
+                }
 
                 if (data.Length < 4)
                 {
@@ -444,6 +753,12 @@ namespace CustomRemoteKey.Ble
             }
             finally
             {
+                lock (_sessions)
+                {
+                    foreach (var session in _sessions.Values) session.ResetKeys();
+                    _sessions.Clear();
+                }
+
                 _provider = null;
                 _state = null;
                 _auth = null;

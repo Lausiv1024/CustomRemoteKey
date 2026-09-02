@@ -59,6 +59,70 @@ namespace CustomRemoteKey.Ble
         }
 
         // ------------------------------------------------------------------
+        // Auth opcode (Phase 5c: 接続ごとのセッション確立)
+        //
+        //   1. Phone -> PC   HELLO     [0x03][deviceId 16B][nonceC 16B]
+        //   2. PC -> Phone   CHALLENGE [0x04][nonceS 16B]                 (Notify)
+        //   3. 双方          SessionKey = HKDF(PairingKey, nonceC||nonceS, "CRK-session-v1")
+        //   4. Phone -> PC   CONFIRM   [0x05][HMAC("client"||nonceC||nonceS) 32B]
+        //   5. PC -> Phone   ACCEPT    [0x06][HMAC("server"||nonceC||nonceS) 32B]  (Notify)
+        //
+        // 手順 4 が通るまで、PC は Control への書き込みを一切受け付けない。
+        // 手順 5 でスマホ側も PC を検証するので相互認証になる。
+        // ------------------------------------------------------------------
+
+        public const byte OpHello = 0x03;
+        public const byte OpChallenge = 0x04;
+        public const byte OpConfirm = 0x05;
+        public const byte OpAccept = 0x06;
+
+        /// <summary>
+        /// セッション確立の失敗 (PC -> Phone, Notify)。[0] opcode / [1] reason
+        ///
+        /// Goal.md では State の 0x14 で返す想定だったが、スマホは Auth の応答を
+        /// 待っているので、待ち受けと同じ characteristic に載せる。State の通知は
+        /// どの要求への応答なのか対応づけられない。
+        /// </summary>
+        public const byte OpAuthFail = 0x07;
+
+        // AuthFail の reason
+        public const byte AuthUnknownDevice = 0x01;   // 知らない deviceId
+        public const byte AuthBadRequest = 0x02;      // 長さが合わない
+        public const byte AuthNoSession = 0x03;       // HELLO より先に CONFIRM が来た
+        public const byte AuthMacMismatch = 0x04;     // HMAC が一致しない
+        public const byte AuthTooManyFailures = 0x05; // 失敗が続いたので一時的に締め出し中
+
+        public const int NonceSize = 16;
+        public const int MacSize = 32;
+        public const int DeviceIdSize = 16;
+
+        public const int HelloLength = 1 + DeviceIdSize + NonceSize;   // 33
+        public const int ChallengeLength = 1 + NonceSize;              // 17
+        public const int ConfirmLength = 1 + MacSize;                  // 33
+        public const int AcceptLength = 1 + MacSize;                   // 33
+
+        /// <summary>セッション確立の失敗を何回まで許すか。超えたら一定時間受け付けない。</summary>
+        public const int MaxAuthFailures = 3;
+
+        public static byte[] Challenge(byte[] nonceServer)
+        {
+            var payload = new byte[ChallengeLength];
+            payload[0] = OpChallenge;
+            Array.Copy(nonceServer, 0, payload, 1, NonceSize);
+            return payload;
+        }
+
+        public static byte[] Accept(byte[] mac)
+        {
+            var payload = new byte[AcceptLength];
+            payload[0] = OpAccept;
+            Array.Copy(mac, 0, payload, 1, MacSize);
+            return payload;
+        }
+
+        public static byte[] AuthFail(byte reason) => new byte[] { OpAuthFail, reason };
+
+        // ------------------------------------------------------------------
         // Control opcode (Central -> Peripheral)
         // ------------------------------------------------------------------
         public const byte OpButton = 0x01;

@@ -272,7 +272,38 @@ status: `0x00` OK / `0x01` PCがペアリング画面を開いていない / `0x
 - 手順5でスマホ側もPCを検証する。これで相互認証になる（偽PCに繋がされても気付ける）。
 - HMACの比較は必ず `CryptographicOperations.FixedTimeEquals` で行う。
 - 切断・再接続のたびにセッション鍵を破棄して1からやり直す。
-- 未知の `deviceId` や検証失敗は State の `0x14` で返し、数回失敗したら接続を切る。
+
+#### Auth のメッセージ (Phase 5c で確定)
+| opcode | 向き | 内容 |
+|---|---|---|
+| `0x03` HELLO | Phone → PC (Write) | `[1..16]` デバイスID / `[17..32]` nonceC。全 33 バイト |
+| `0x04` CHALLENGE | PC → Phone (Notify) | `[1..16]` nonceS。全 17 バイト |
+| `0x05` CONFIRM | Phone → PC (Write) | `[1..32]` HMAC(`"client"`)。全 33 バイト |
+| `0x06` ACCEPT | PC → Phone (Notify) | `[1..32]` HMAC(`"server"`)。全 33 バイト |
+| `0x07` AUTH_FAIL | PC → Phone (Notify) | `[1]` reason |
+
+reason: `0x01` 知らないデバイスID / `0x02` 長さ不正 / `0x03` HELLOより先にCONFIRMが来た /
+`0x04` HMAC不一致 / `0x05` 失敗が続いたため締め出し中。
+
+実装して分かったこと:
+
+- **失敗の通知は State の `0x14` ではなく Auth の `0x07` に載せた。** スマホは Auth の応答を
+  待っているので、待ち受けと別の characteristic に返すと、どの要求への応答なのか
+  対応づけられない。
+- **Windows には Peripheral 側から LE リンクを切る API が無い。** 「数回失敗したら接続を切る」は
+  実現できないので、代わりに **3回失敗したらその接続からの Auth を30秒受け付けない**。
+- **スマホごとの識別には `GattWriteRequestedEventArgs.Session.DeviceId.Id` を使う。**
+  実測値は `BluetoothLE#BluetoothLE<PCのアドレス>-<スマホのアドレス>` で、
+  相手ごとに別の値になる。ただしスマホ側は **RPA (ランダム化されたアドレス)** なので
+  接続のたびに変わる。永続的な身元は HELLO の `deviceId` の方で、この文字列は
+  「今繋がっている接続」を指すだけのものとして使う。
+- 切断の検知は `GattSession.SessionStatusChanged` が `Closed` になったところで拾い、
+  セッションを破棄する。破棄しないと、同じアドレスを名乗る相手が認証済みの状態を
+  そのまま引き継げてしまう。
+- **購読の検知 (`SubscribedClientsChanged`) でレイアウトを送るのはやめた。**
+  購読は認証より前に済むので、未認証の相手にボタン名が渡ってしまっていた。
+  レイアウトは Control 経由の再送要求 (`0x05`) にだけ応える。
+  Phase 4 から続いていた「接続のたびに2回送る」も、これで1回になった。
 
 ### Control / State の暗号化
 確立した `SessionKey` でAES-GCMを掛ける。
@@ -452,8 +483,16 @@ Phase 5b の実機検証で **Camera.MAUI 1.5.1 では QR を読めない**こ�
     (失敗したら従来のスキャンに落ちる)。
     未ペアリングのプレースホルダを昇格させる作りにしたので、
     ペアリング前に設定していたボタン (音量アップ/スクショ/ミュート/Paste 等) は保持された。
-  - **5c — セッション確立** HELLO / CHALLENGE / CONFIRM / ACCEPT。
-    CONFIRM の検証が通るまで Control を受け付けない。
+  - **5c — セッション確立** ✅ 完了 (**実機で確認**)。
+    HELLO / CHALLENGE / CONFIRM / ACCEPT の4往復で `SessionKey` を作り、
+    CONFIRM が通るまで Control を一切受け付けない。実測はやり取り全体で **約200ms**、
+    接続完了までの体感は 5b と変わらない。
+    実機で確認したこと:
+    - 正しい鍵 → セッション確立 → レイアウト受信 → ボタン送信 (7〜30ms) まで通る
+    - `PairingKey` を **1ビットだけ** 変えた PC では CONFIRM が `0x07 0x04` で拒否され、
+      スマホは「接続済み (未認証)」表示のまま。その状態のボタン操作は
+      PC 側で7件すべて破棄された (レイアウトも届かない)
+    - 切断すると PC 側のセッションが破棄される
   - **5d — Control / State の暗号化** AES-GCM + カウンタでリプレイ拒否。
   - **5e — 複数PCの登録とデバイス一覧UI** 今はスマホ側が1台だけ覚える。
 - **Phase 6 — レイアウト同期・グリッドサイズ可変・スライダー**

@@ -172,6 +172,38 @@ namespace CustomRemoteKey
         }
 
         /// <summary>
+        /// デバイスIDから PairingKey を取り出す (Phase 5c のセッション鍵の導出元)。
+        /// BLE のスレッドから呼ばれるので、設定の読み取りは UI スレッドへ寄せる。
+        /// </summary>
+        byte[] ResolvePairingKey(Guid deviceId)
+        {
+            return Dispatcher.Invoke(() =>
+            {
+                var device = FindDevice(deviceId);
+                if (device == null || string.IsNullOrEmpty(device.PairingKey)) return null;
+
+                try
+                {
+                    return Convert.FromBase64String(device.PairingKey);
+                }
+                catch (FormatException)
+                {
+                    Console.WriteLine("[BLE] PairingKey が壊れています: {0}", device.Name);
+                    return null;
+                }
+            });
+        }
+
+        DeviceConfig FindDevice(Guid deviceId)
+        {
+            foreach (var device in config.Devices)
+            {
+                if (device.Id == deviceId) return device;
+            }
+            return null;
+        }
+
+        /// <summary>
         /// ペアリングが成立したデバイスを設定に取り込む。AddDevice から呼ばれる。
         ///
         /// 初回起動時に置かれる未ペアリングのプレースホルダが 1 台だけ残っている場合は、
@@ -353,14 +385,24 @@ namespace CustomRemoteKey
         private async void StartBle()
         {
             ble.Log += (s, message) => Console.WriteLine("[BLE] {0}", message);
+
+            // セッション確立 (Phase 5c) はこれが無いと一切成立しない。
+            // 成立しなければ Control も通らないので、必ず StartAsync より先に渡す。
+            ble.SetPairingKeyResolver(ResolvePairingKey);
+            ble.SessionEstablished += (s, deviceId) => Dispatcher.Invoke(() =>
+            {
+                var device = FindDevice(deviceId);
+                Console.WriteLine("[BLE] 認証済みの接続: {0}", device?.Name ?? deviceId.ToString());
+            });
             ble.ButtonEvent += (s, e) =>
                 Dispatcher.Invoke(() => HandleButton(e.Profile, e.ButtonId, e.Pressed));
             ble.ProfileChangeRequested += (s, profile) =>
                 Dispatcher.Invoke(() => HandleProfileChange(profile));
-            // 購読検知は取りこぼすことがある (スマホの異常終了を Windows が
-            // 検知できず、再購読でも発火しない) ので、スマホからの明示的な要求を
-            // 本命にして両方を受ける。二重に送っても実害はない。
-            ble.ClientSubscribed += (s, e) => SendLayout();
+            // レイアウトはスマホからの明示的な要求にだけ応える。
+            // 購読の検知 (ClientSubscribed) では送らない。Phase 5c より前は
+            // 取りこぼし対策として両方で送っていたが、購読は認証の前に済むので、
+            // それだと未認証の相手にボタン名が渡ってしまう。要求は Control 経由なので
+            // 認証を通らないと届かない。接続のたびの二重送信もこれで無くなる。
             ble.LayoutRequested += (s, e) => SendLayout();
 
             stuckKeyWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };

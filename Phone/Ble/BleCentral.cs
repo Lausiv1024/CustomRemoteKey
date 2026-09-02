@@ -22,8 +22,8 @@ internal sealed class PairingOutcome
 /// Phase 2b の疎通用 Central 実装。
 ///
 /// PC (Peripheral) の GATT サーバに接続し、Control へボタンイベントを書き、
-/// State の通知を受け取る。Auth では Phase 5b のペアリングを扱う。
-/// セッション確立 (5c) と Control/State の暗号化 (5d) はまだ。
+/// State の通知を受け取る。Auth ではペアリング (5b) とセッション確立 (5c) を扱う。
+/// Control/State の暗号化 (5d) はまだ。
 /// </summary>
 internal sealed class BleCentral
 {
@@ -58,8 +58,32 @@ internal sealed class BleCentral
     ICharacteristic _info;
     ICharacteristic _auth;
 
-    /// <summary>Auth の応答を 1 通だけ待つための受け皿。</summary>
-    TaskCompletionSource<byte[]> _authWaiter;
+    /// <summary>この接続で使うペアリング情報。ConnectAsync が受け取る。</summary>
+    PairedPc _paired;
+
+    /// <summary>
+    /// Auth の応答を 1 通だけ待つための受け皿。
+    /// 期待していない opcode の通知で起こされないよう、待っている種類も持つ。
+    /// </summary>
+    sealed class AuthWaiter
+    {
+        public byte Expected { get; init; }
+        public TaskCompletionSource<byte[]> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    AuthWaiter _authWaiter;
+
+    /// <summary>
+    /// 接続ごとのセッション鍵 (Phase 5c)。確立できていなければ null。
+    /// Phase 5d ではこれで Control / State に AES-GCM を掛ける。
+    /// </summary>
+    byte[] _sessionKey;
+
+    /// <summary>
+    /// PC がこの接続を認証したか。false の間、PC は Control を黙って捨てる。
+    /// </summary>
+    public bool IsAuthenticated => _sessionKey is not null;
 
     public event Action<string> Log;
     public event Action<byte[]> StateReceived;
@@ -93,13 +117,22 @@ internal sealed class BleCentral
     /// <summary>
     /// PC に接続する。
     /// </summary>
+    /// <param name="pc">
+    /// ペアリング済みの PC。渡すと接続後にセッションを確立する。null のときは
+    /// 未認証のまま繋ぐ (ペアリングの最中はこちら)。PC は未認証の接続からの
+    /// Control を黙って捨てるので、この場合ボタンは効かない。
+    /// </param>
     /// <param name="bleAddress">
     /// 16進12桁の BLE アドレス。ペアリング QR から得たものを渡すとスキャンを飛ばして直結する。
     /// Windows はアドバタイズにカスタムサービスの UUID を載せないため、スキャン経路は
     /// 「片っ端から繋いでサービスを確認する」しかなく遅い。分かっているなら直結が確実。
+    /// 省略すると <paramref name="pc"/> のアドレスを使う。
     /// </param>
-    public async Task<bool> ConnectAsync(string bleAddress = null, CancellationToken ct = default)
+    public async Task<bool> ConnectAsync(
+        PairedPc pc, string bleAddress = null, CancellationToken ct = default)
     {
+        bleAddress ??= pc?.BleAddress;
+
         if (IsConnected) return true;
 
         if (!_ble.IsAvailable)
@@ -115,6 +148,8 @@ internal sealed class BleCentral
 
         var device = await TryGetKnownDeviceAsync(bleAddress, ct) ?? await ScanForServerAsync(ct);
         if (device is null) return false;
+
+        _paired = pc;
 
         // PC 側アプリが再起動すると GATT のハンドルが変わる。Android は古いハンドルを
         // キャッシュしており、そのまま繋ぐと読み書きが黙って捨てられる (時々出る
@@ -239,6 +274,13 @@ internal sealed class BleCentral
                 Cleanup();
                 return false;
             }
+
+            // Phase 5c: ここから先の Control は認証済みでないと PC に捨てられる。
+            // 失敗しても接続自体は残す。ペアリングし直す導線 (QR) が同じ接続を使うため。
+            if (_paired is null)
+                Report("ペアリング情報がありません。PC の「デバイスの追加」から登録してください。");
+            else if (!await EstablishSessionAsync(_paired, ct))
+                Report("セッションを確立できませんでした。ボタン操作は PC に無視されます。");
 
             _keepalive = new System.Threading.Timer(
                 OnKeepaliveTick, null, KeepaliveInterval, KeepaliveInterval);
@@ -528,7 +570,41 @@ internal sealed class BleCentral
         if (data is null || data.Length == 0) return;
 
         Report($"Auth 受信: {Convert.ToHexString(data)}");
-        Interlocked.Exchange(ref _authWaiter, null)?.TrySetResult(data);
+
+        var waiter = Volatile.Read(ref _authWaiter);
+        if (waiter is null) return;
+
+        // 待っている応答か、失敗の通知だけを拾う。取り違えると別の手順の
+        // ペイロードを解釈してしまうので、opcode で必ず絞る。
+        if (data[0] != waiter.Expected && data[0] != CrkProtocol.OpAuthFail) return;
+
+        Interlocked.CompareExchange(ref _authWaiter, null, waiter);
+        waiter.Completion.TrySetResult(data);
+    }
+
+    /// <summary>
+    /// Auth へ書き込み、期待する opcode の通知が返るまで待つ。
+    /// AuthFail (0x07) もここで返るので、呼び出し側が opcode を見て判断する。
+    /// </summary>
+    async Task<byte[]> ExchangeAuthAsync(byte[] request, byte expected, CancellationToken ct)
+    {
+        var waiter = new AuthWaiter { Expected = expected };
+        Interlocked.Exchange(ref _authWaiter, waiter);
+
+        try
+        {
+            // 認証のやり取りは取りこぼすと詰まるので、ACK を待つ書き込みにする
+            _auth.WriteType = CharacteristicWriteType.Default;
+            await _auth.WriteAsync(request, ct);
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            return await waiter.Completion.Task.WaitAsync(timeout.Token);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _authWaiter, null, waiter);
+        }
     }
 
     /// <summary>
@@ -546,19 +622,11 @@ internal sealed class BleCentral
         using var ecdh = CrkCrypto.CreateEphemeralKey();
         byte[] phonePublicKey = CrkCrypto.ExportPublicKey(ecdh);
 
-        var waiter = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Interlocked.Exchange(ref _authWaiter, waiter);
-
         byte[] response;
         try
         {
-            // ペアリングは取りこぼすと詰まるので、ACK を待つ書き込みにする
-            _auth.WriteType = CharacteristicWriteType.Default;
-            await _auth.WriteAsync(CrkProtocol.PairRequest(phonePublicKey, deviceName), ct);
-
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            response = await waiter.Task.WaitAsync(timeout.Token);
+            response = await ExchangeAuthAsync(
+                CrkProtocol.PairRequest(phonePublicKey, deviceName), CrkProtocol.OpPairResponse, ct);
         }
         catch (OperationCanceledException)
         {
@@ -567,10 +635,6 @@ internal sealed class BleCentral
         catch (Exception ex)
         {
             return PairingOutcome.Fail($"ペアリング要求の送信に失敗しました: {ex.Message}");
-        }
-        finally
-        {
-            Interlocked.CompareExchange(ref _authWaiter, null, waiter);
         }
 
         if (response.Length < 2 || response[0] != CrkProtocol.OpPairResponse)
@@ -609,6 +673,107 @@ internal sealed class BleCentral
             "PC がペアリング要求を受け付けませんでした。QR を読み直してください。",
         _ => $"PC がペアリングを拒否しました (status=0x{status:X2})。",
     };
+
+    /// <summary>
+    /// 接続ごとのセッションを確立する (Goal.md「接続のたびのセッション確立」)。
+    ///
+    /// 長期鍵 (PairingKey) は線に流さない。双方の nonce から派生させた
+    /// セッション鍵で HMAC を突き合わせ、互いに同じ長期鍵を持つことだけを示す。
+    /// 手順 5 でこちらも PC を検証するので、偽の PC に繋がされても気付ける。
+    /// </summary>
+    public async Task<bool> EstablishSessionAsync(PairedPc pc, CancellationToken ct = default)
+    {
+        if (_auth is null)
+        {
+            Report("Auth の characteristic が無いのでセッションを確立できません。");
+            return false;
+        }
+        if (pc?.PairingKey is null)
+        {
+            Report("ペアリング情報がありません。");
+            return false;
+        }
+
+        ClearSessionKey();
+
+        byte[] nonceClient = CrkCrypto.RandomBytes(CrkProtocol.NonceSize);
+        byte[] sessionKey = null;
+
+        try
+        {
+            // 1. HELLO -> 2. CHALLENGE
+            var challenge = await ExchangeAuthAsync(
+                CrkProtocol.Hello(pc.DeviceId, nonceClient), CrkProtocol.OpChallenge, ct);
+
+            if (challenge[0] == CrkProtocol.OpAuthFail)
+            {
+                Report(CrkProtocol.DescribeAuthFail(challenge.Length > 1 ? challenge[1] : (byte)0));
+                return false;
+            }
+            if (challenge.Length != CrkProtocol.ChallengeLength)
+            {
+                Report($"CHALLENGE の長さが不正です ({challenge.Length} バイト)。");
+                return false;
+            }
+
+            byte[] nonceServer = challenge[1..];
+
+            // 3. 双方で同じセッション鍵を導出する
+            sessionKey = CrkCrypto.DeriveSessionKey(pc.PairingKey, nonceClient, nonceServer);
+
+            // 4. CONFIRM -> 5. ACCEPT
+            byte[] clientMac = CrkCrypto.ComputeConfirmMac(sessionKey, "client", nonceClient, nonceServer);
+            var accept = await ExchangeAuthAsync(
+                CrkProtocol.Confirm(clientMac), CrkProtocol.OpAccept, ct);
+
+            if (accept[0] == CrkProtocol.OpAuthFail)
+            {
+                Report(CrkProtocol.DescribeAuthFail(accept.Length > 1 ? accept[1] : (byte)0));
+                return false;
+            }
+            if (accept.Length != CrkProtocol.AcceptLength)
+            {
+                Report($"ACCEPT の長さが不正です ({accept.Length} バイト)。");
+                return false;
+            }
+
+            byte[] expected = CrkCrypto.ComputeConfirmMac(sessionKey, "server", nonceClient, nonceServer);
+
+            // 比較は必ず定数時間で行う
+            if (!CrkCrypto.FixedTimeEquals(expected, accept.AsSpan(1)))
+            {
+                Report("PC の応答を検証できませんでした。偽の PC に接続している可能性があります。");
+                return false;
+            }
+
+            _sessionKey = sessionKey;
+            sessionKey = null;   // 下の finally で消さない
+            Report("セッションを確立しました。");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            Report("PC からセッションの応答がありません。");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Report($"セッションの確立に失敗: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            if (sessionKey is not null)
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(sessionKey);
+        }
+    }
+
+    void ClearSessionKey()
+    {
+        if (_sessionKey is null) return;
+        System.Security.Cryptography.CryptographicOperations.ZeroMemory(_sessionKey);
+        _sessionKey = null;
+    }
 
     void OnStateUpdated(object sender, CharacteristicUpdatedEventArgs e)
     {
@@ -745,7 +910,10 @@ internal sealed class BleCentral
             _auth.ValueUpdated -= OnAuthUpdated;
 
         // ペアリング待ちのまま切れたら、待っている側を止める
-        Interlocked.Exchange(ref _authWaiter, null)?.TrySetCanceled();
+        Interlocked.Exchange(ref _authWaiter, null)?.Completion.TrySetCanceled();
+
+        // 切断したらセッション鍵は捨てる。繋ぎ直したら 1 から張り直す。
+        ClearSessionKey();
 
         _state = null;
         _control = null;

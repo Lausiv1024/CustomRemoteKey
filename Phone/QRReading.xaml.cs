@@ -1,4 +1,4 @@
-using CommunityToolkit.Maui.Alerts;
+﻿using CommunityToolkit.Maui.Alerts;
 using CommunityToolkit.Maui.Core;
 using Phone.Ble;
 using Phone.Ble.Security;
@@ -74,8 +74,9 @@ public partial class QRReading : ContentPage
                 return;
             }
 
+            // ペアリング前なので、まだ認証できる材料が無い。未認証で繋ぐ。
             Status.Text = $"PC に接続しています ({PairingQr.ToDisplay(bleAddress)})...";
-            if (!await ble.ConnectAsync(bleAddress))
+            if (!await ble.ConnectAsync(null, bleAddress))
             {
                 await FailAsync("PC に接続できませんでした。PC 側でアプリが起動しているか確認してください。");
                 return;
@@ -120,6 +121,12 @@ public partial class QRReading : ContentPage
                 await FailAsync("ペアリング情報を安全に保存できませんでした。");
                 return;
             }
+
+            // 今の接続はまだ未認証なので、このままだと PC はボタンを捨てる。
+            // 繋ぎ直させずに、その場でセッションを張ってしまう。
+            Processing.IsRunning = true;
+            Status.Text = "セッションを確立しています...";
+            await ble.EstablishSessionAsync(paired);
 
             await MakeToast("ペアリングが完了しました。");
             await Navigation.PopAsync();

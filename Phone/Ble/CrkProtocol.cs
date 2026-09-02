@@ -58,6 +58,67 @@ internal static class CrkProtocol
         return encoding.GetBytes(text[..chars]);
     }
 
+    // ------------------------------------------------------------------
+    // Auth opcode (Phase 5c: 接続ごとのセッション確立)
+    //
+    //   1. Phone -> PC   HELLO     [0x03][deviceId 16B][nonceC 16B]
+    //   2. PC -> Phone   CHALLENGE [0x04][nonceS 16B]                 (Notify)
+    //   3. 双方          SessionKey = HKDF(PairingKey, nonceC||nonceS, "CRK-session-v1")
+    //   4. Phone -> PC   CONFIRM   [0x05][HMAC("client"||nonceC||nonceS) 32B]
+    //   5. PC -> Phone   ACCEPT    [0x06][HMAC("server"||nonceC||nonceS) 32B]  (Notify)
+    // ------------------------------------------------------------------
+
+    public const byte OpHello = 0x03;
+    public const byte OpChallenge = 0x04;
+    public const byte OpConfirm = 0x05;
+    public const byte OpAccept = 0x06;
+
+    /// <summary>セッション確立の失敗 (PC -> Phone, Notify)。[0] opcode / [1] reason</summary>
+    public const byte OpAuthFail = 0x07;
+
+    public const byte AuthUnknownDevice = 0x01;
+    public const byte AuthBadRequest = 0x02;
+    public const byte AuthNoSession = 0x03;
+    public const byte AuthMacMismatch = 0x04;
+    public const byte AuthTooManyFailures = 0x05;
+
+    public const int NonceSize = 16;
+    public const int MacSize = 32;
+    public const int DeviceIdSize = 16;
+
+    public const int ChallengeLength = 1 + NonceSize;
+    public const int AcceptLength = 1 + MacSize;
+
+    public static byte[] Hello(Guid deviceId, byte[] nonceClient)
+    {
+        var payload = new byte[1 + DeviceIdSize + NonceSize];
+        payload[0] = OpHello;
+        deviceId.ToByteArray().CopyTo(payload, 1);
+        nonceClient.CopyTo(payload, 1 + DeviceIdSize);
+        return payload;
+    }
+
+    public static byte[] Confirm(byte[] mac)
+    {
+        var payload = new byte[1 + MacSize];
+        payload[0] = OpConfirm;
+        mac.CopyTo(payload, 1);
+        return payload;
+    }
+
+    /// <summary>AuthFail の reason をそのままユーザーに見せる文言にする。</summary>
+    public static string DescribeAuthFail(byte reason) => reason switch
+    {
+        AuthUnknownDevice =>
+            "PC がこの端末を知らないと言っています。PC 側でデバイスが削除された可能性があります。ペアリングし直してください。",
+        AuthBadRequest => "PC がセッション要求を受け付けませんでした。",
+        AuthNoSession => "PC 側のセッションが失われました。接続し直してください。",
+        AuthMacMismatch =>
+            "PC との照合に失敗しました。ペアリング情報が食い違っています。ペアリングし直してください。",
+        AuthTooManyFailures => "失敗が続いたため PC が一時的に受け付けを止めています。少し待ってからやり直してください。",
+        _ => $"PC がセッションを拒否しました (reason=0x{reason:X2})。",
+    };
+
     // Control opcode (Central -> Peripheral)
     public const byte OpButton = 0x01;
     public const byte OpProfile = 0x02;

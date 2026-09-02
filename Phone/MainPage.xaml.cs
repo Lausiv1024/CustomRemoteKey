@@ -158,8 +158,10 @@ namespace Phone
 
         void UpdateConnectionState()
         {
+            // 認証済みかどうかは黙って隠さない。未認証だと PC がボタンを捨てるので、
+            // 「繋がっているのに効かない」の理由がここに出ていないと分からなくなる。
             if (_ble.IsConnected)
-                ConnectionState.Text = "接続済み";
+                ConnectionState.Text = _ble.IsAuthenticated ? "接続済み" : "接続済み (未認証)";
             else if (_pairedPc is null)
                 ConnectionState.Text = "未接続 (未ペアリング)";
             else
@@ -184,7 +186,7 @@ namespace Phone
                         AppendLog("BLE の権限が許可されませんでした。");
                         return;
                     }
-                    await _ble.ConnectAsync(_pairedPc?.BleAddress);
+                    await _ble.ConnectAsync(_pairedPc);
                 }
             }
             finally
