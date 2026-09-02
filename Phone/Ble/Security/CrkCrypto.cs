@@ -99,6 +99,96 @@ internal static class CrkCrypto
     public static bool FixedTimeEquals(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b) =>
         CryptographicOperations.FixedTimeEquals(a, b);
 
+    // ------------------------------------------------------------------
+    // Phase 5d: Control / State の暗号化
+    //
+    // 送信フォーマット: [counter (8B, ビッグエンディアン)][ciphertext][tag (16B)]
+    // nonce (12B) = 方向タグ (4B) || counter (8B)
+    //
+    // **GCM は同じ鍵で同じ nonce を二度使うと鍵ごと破れる。** ここがこの実装で
+    // いちばん壊してはいけないところなので、次の2つを必ず守ること。
+    //   1. 方向タグでスマホ→PC と PC→スマホ を分ける。両向きが同じ鍵を使うため。
+    //   2. counter は送信のたびに必ず増やす。呼び出し側で直列化すること。
+    // セッション鍵は接続ごとに作り直すので、counter は接続のたびに 0 から始めてよい。
+    // ------------------------------------------------------------------
+
+    /// <summary>GCM の nonce 長。12 バイト以外を使う理由は無い。</summary>
+    public const int GcmNonceSize = 12;
+
+    /// <summary>フレーム先頭に載せる counter の長さ。</summary>
+    public const int CounterSize = 8;
+
+    /// <summary>counter と tag だけのフレーム (平文 0 バイト) の長さ。</summary>
+    public const int FrameOverhead = CounterSize + TagSize;
+
+    /// <summary>方向タグ: スマホ → PC (Control)。</summary>
+    public static readonly byte[] DirectionControl = "CTRL"u8.ToArray();
+
+    /// <summary>方向タグ: PC → スマホ (State)。</summary>
+    public static readonly byte[] DirectionState = "STAT"u8.ToArray();
+
+    /// <summary>
+    /// 平文を封じてフレームにする。<paramref name="counter"/> は
+    /// 同じ鍵と方向の組み合わせで二度と同じ値を渡してはいけない。
+    /// </summary>
+    public static byte[] Seal(byte[] key, byte[] direction, ulong counter, byte[] plaintext)
+    {
+        var frame = new byte[CounterSize + plaintext.Length + TagSize];
+        BinaryPrimitives.WriteUInt64BigEndian(frame.AsSpan(0, CounterSize), counter);
+
+        Span<byte> nonce = stackalloc byte[GcmNonceSize];
+        BuildNonce(direction, counter, nonce);
+
+        using var gcm = new AesGcm(key, TagSize);
+        gcm.Encrypt(nonce, plaintext,
+            frame.AsSpan(CounterSize, plaintext.Length),
+            frame.AsSpan(CounterSize + plaintext.Length, TagSize));
+        return frame;
+    }
+
+    /// <summary>
+    /// フレームを開く。タグが合わなければ false。
+    /// **リプレイの拒否はここではやらない。** 呼び出し側が
+    /// <paramref name="counter"/> を直前の値と比べて、増えていなければ捨てること。
+    /// </summary>
+    public static bool TryOpen(byte[] key, byte[] direction, byte[] frame,
+                               out byte[] plaintext, out ulong counter)
+    {
+        plaintext = null;
+        counter = 0;
+        if (key is null || frame is null || frame.Length < FrameOverhead) return false;
+
+        counter = BinaryPrimitives.ReadUInt64BigEndian(frame.AsSpan(0, CounterSize));
+
+        Span<byte> nonce = stackalloc byte[GcmNonceSize];
+        BuildNonce(direction, counter, nonce);
+
+        int bodyLength = frame.Length - FrameOverhead;
+        var opened = new byte[bodyLength];
+        try
+        {
+            using var gcm = new AesGcm(key, TagSize);
+            gcm.Decrypt(nonce,
+                frame.AsSpan(CounterSize, bodyLength),
+                frame.AsSpan(CounterSize + bodyLength, TagSize),
+                opened);
+        }
+        catch (CryptographicException)
+        {
+            // タグが合わない = 改竄されたか、鍵が違うか、counter を書き換えられた
+            return false;
+        }
+
+        plaintext = opened;
+        return true;
+    }
+
+    static void BuildNonce(byte[] direction, ulong counter, Span<byte> nonce)
+    {
+        direction.CopyTo(nonce);
+        BinaryPrimitives.WriteUInt64BigEndian(nonce[DirectionControl.Length..], counter);
+    }
+
     public static byte[] Concat(params byte[][] parts)
     {
         var result = new byte[parts.Sum(p => p.Length)];

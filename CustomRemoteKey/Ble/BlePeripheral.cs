@@ -70,6 +70,19 @@ namespace CustomRemoteKey.Ble
         /// <summary>切断を検知するために保持する。二重に購読しないよう印も持つ。</summary>
         public bool Watched { get; set; }
 
+        /// <summary>
+        /// 次に State を送るときのカウンタ。送信のたびに増やす。
+        /// **同じセッション鍵で同じ値を二度使うと GCM が破れる**ので、
+        /// 増やすところと暗号化するところは必ず <see cref="Gate"/> の中で行う。
+        /// </summary>
+        public ulong SendCounter { get; set; }
+
+        /// <summary>最後に受け入れた Control のカウンタ。これ以下は破棄する。</summary>
+        public ulong LastReceivedCounter { get; set; }
+
+        /// <summary>鍵とカウンタを触るときのロック。</summary>
+        public object Gate { get; } = new object();
+
         public void ResetKeys()
         {
             if (SessionKey != null) CryptographicOperations.ZeroMemory(SessionKey);
@@ -77,6 +90,11 @@ namespace CustomRemoteKey.Ble
             NonceClient = null;
             NonceServer = null;
             IsAuthenticated = false;
+
+            // セッション鍵が変わるのでカウンタも 0 に戻してよい。
+            // (鍵が同じままカウンタだけ巻き戻すのは絶対に駄目)
+            SendCounter = 0;
+            LastReceivedCounter = 0;
         }
     }
 
@@ -433,12 +451,18 @@ namespace CustomRemoteKey.Ble
             Array.Copy(data, 1 + CrkProtocol.DeviceIdSize, nonceClient, 0, nonceClient.Length);
             byte[] nonceServer = CrkCrypto.RandomBytes(CrkProtocol.NonceSize);
 
-            session.DeviceId = deviceId;
-            session.NonceClient = nonceClient;
-            session.NonceServer = nonceServer;
             try
             {
-                session.SessionKey = CrkCrypto.DeriveSessionKey(pairingKey, nonceClient, nonceServer);
+                byte[] sessionKey = CrkCrypto.DeriveSessionKey(pairingKey, nonceClient, nonceServer);
+                lock (session.Gate)
+                {
+                    session.DeviceId = deviceId;
+                    session.NonceClient = nonceClient;
+                    session.NonceServer = nonceServer;
+                    session.SessionKey = sessionKey;
+                    session.SendCounter = 0;
+                    session.LastReceivedCounter = 0;
+                }
             }
             finally
             {
@@ -483,25 +507,41 @@ namespace CustomRemoteKey.Ble
                 return;
             }
 
-            byte[] expected = CrkCrypto.ComputeConfirmMac(
-                session.SessionKey, "client", session.NonceClient, session.NonceServer);
-
             var received = new byte[CrkProtocol.MacSize];
             Array.Copy(data, 1, received, 0, received.Length);
 
-            // 比較は必ず定数時間で行う。1 バイトずつ合わせ込まれないようにするため。
-            if (!CrkCrypto.FixedTimeEquals(expected, received))
+            byte[] serverMac;
+            lock (session.Gate)
+            {
+                if (session.SessionKey == null)
+                {
+                    Report("検証の途中でセッションが失われました。");
+                    return;
+                }
+
+                byte[] expected = CrkCrypto.ComputeConfirmMac(
+                    session.SessionKey, "client", session.NonceClient, session.NonceServer);
+
+                // 比較は必ず定数時間で行う。1 バイトずつ合わせ込まれないようにするため。
+                if (!CrkCrypto.FixedTimeEquals(expected, received))
+                    serverMac = null;
+                else
+                    serverMac = CrkCrypto.ComputeConfirmMac(
+                        session.SessionKey, "server", session.NonceClient, session.NonceServer);
+
+                if (serverMac != null)
+                {
+                    session.IsAuthenticated = true;
+                    session.Failures = 0;
+                }
+            }
+
+            if (serverMac == null)
             {
                 Report("CONFIRM の検証に失敗しました。");
                 await RejectAsync(session, gattSession, CrkProtocol.AuthMacMismatch);
                 return;
             }
-
-            byte[] serverMac = CrkCrypto.ComputeConfirmMac(
-                session.SessionKey, "server", session.NonceClient, session.NonceServer);
-
-            session.IsAuthenticated = true;
-            session.Failures = 0;
 
             Report(string.Format("セッションを確立しました: {0}", session.DeviceId));
             await NotifyAuthAsync(CrkProtocol.Accept(serverMac), gattSession);
@@ -516,13 +556,18 @@ namespace CustomRemoteKey.Ble
         /// </summary>
         async Task RejectAsync(ClientSession session, GattSession gattSession, byte reason)
         {
-            session.ResetKeys();
-            session.Failures++;
-
-            if (session.Failures >= CrkProtocol.MaxAuthFailures)
+            int failures;
+            lock (session.Gate)
             {
-                session.BlockedUntil = DateTime.UtcNow.AddSeconds(30);
-                Report(string.Format("認証の失敗が {0} 回続いたため、30 秒間受け付けません。", session.Failures));
+                session.ResetKeys();
+                failures = ++session.Failures;
+                if (failures >= CrkProtocol.MaxAuthFailures)
+                    session.BlockedUntil = DateTime.UtcNow.AddSeconds(30);
+            }
+
+            if (failures >= CrkProtocol.MaxAuthFailures)
+            {
+                Report(string.Format("認証の失敗が {0} 回続いたため、30 秒間受け付けません。", failures));
                 reason = CrkProtocol.AuthTooManyFailures;
             }
 
@@ -535,14 +580,13 @@ namespace CustomRemoteKey.Ble
         /// <summary>
         /// Control を受け付けてよい接続かどうか。HELLO/CONFIRM を通していない接続は false。
         /// </summary>
-        bool IsAuthenticated(GattSession gattSession)
+        bool TryGetAuthenticatedSession(GattSession gattSession, out ClientSession session)
         {
-            string key = SessionKeyOf(gattSession);
             lock (_sessions)
             {
-                ClientSession session;
-                return _sessions.TryGetValue(key, out session) && session.IsAuthenticated;
+                if (!_sessions.TryGetValue(SessionKeyOf(gattSession), out session)) return false;
             }
+            return session.IsAuthenticated;
         }
 
         static string SessionKeyOf(GattSession gattSession)
@@ -588,7 +632,7 @@ namespace CustomRemoteKey.Ble
                 _sessions.Remove(key);
             }
 
-            session.ResetKeys();
+            lock (session.Gate) session.ResetKeys();
             sender.SessionStatusChanged -= OnGattSessionStatusChanged;
             Report("接続が切れたのでセッションを破棄しました。");
         }
@@ -686,11 +730,16 @@ namespace CustomRemoteKey.Ble
 
                 // Phase 5c: セッション確立を通していない接続からの書き込みは捨てる。
                 // 線の上には何も返さない (相手にヒントを与えない)。ログには残す。
-                if (!IsAuthenticated(gattSession))
+                ClientSession session;
+                if (!TryGetAuthenticatedSession(gattSession, out session))
                 {
                     Report("未認証の接続からの Control を破棄しました。");
                     return;
                 }
+
+                // Phase 5d: ここから先は暗号化されている。
+                data = OpenControl(session, data);
+                if (data == null) return;
 
                 if (data.Length < 4)
                 {
@@ -725,18 +774,82 @@ namespace CustomRemoteKey.Ble
             }
         }
 
+        /// <summary>
+        /// Control のフレームを開き、リプレイを弾く。駄目なら null。
+        /// </summary>
+        byte[] OpenControl(ClientSession session, byte[] frame)
+        {
+            byte[] plaintext;
+            ulong counter;
+
+            lock (session.Gate)
+            {
+                if (session.SessionKey == null)
+                {
+                    Report("セッション鍵が無いので Control を破棄しました。");
+                    return null;
+                }
+
+                if (!CrkCrypto.TryOpen(session.SessionKey, CrkCrypto.DirectionControl,
+                                       frame, out plaintext, out counter))
+                {
+                    Report("Control を復号できませんでした。破棄します。");
+                    return null;
+                }
+
+                // 同じカウンタの再送は必ず捨てる。これが無いと、盗み見た1回分の
+                // ボタン操作をそのまま流し直すだけで操作できてしまう。
+                if (counter <= session.LastReceivedCounter)
+                {
+                    Report(string.Format(
+                        "巻き戻った Control を破棄しました (counter={0}, 直前={1})。",
+                        counter, session.LastReceivedCounter));
+                    return null;
+                }
+                session.LastReceivedCounter = counter;
+            }
+
+            return plaintext;
+        }
+
+        /// <summary>
+        /// State を通知する。認証済みの接続にだけ、その接続の鍵で暗号化して送る。
+        /// 未認証の相手には何も送らない。
+        /// </summary>
         public async Task NotifyStateAsync(byte[] payload)
         {
             if (!IsRunning || _state == null) return;
-            if (_state.SubscribedClients.Count == 0) return;
 
-            try
+            foreach (var client in _state.SubscribedClients)
             {
-                await _state.NotifyValueAsync(ToBuffer(payload));
-            }
-            catch (Exception ex)
-            {
-                Report("State の通知に失敗: " + ex.Message);
+                ClientSession session;
+                if (!TryGetAuthenticatedSession(client.Session, out session)) continue;
+
+                byte[] frame;
+                lock (session.Gate)
+                {
+                    if (session.SessionKey == null) continue;
+
+                    // ここまで来ることはまずないが、カウンタを一周させると
+                    // nonce が再利用されて鍵が破れる。回るくらいなら送らない。
+                    if (session.SendCounter == ulong.MaxValue)
+                    {
+                        Report("State のカウンタが上限に達しました。繋ぎ直してください。");
+                        continue;
+                    }
+
+                    frame = CrkCrypto.Seal(session.SessionKey, CrkCrypto.DirectionState,
+                                           ++session.SendCounter, payload);
+                }
+
+                try
+                {
+                    await _state.NotifyValueAsync(ToBuffer(frame), client);
+                }
+                catch (Exception ex)
+                {
+                    Report("State の通知に失敗: " + ex.Message);
+                }
             }
         }
 
@@ -755,7 +868,10 @@ namespace CustomRemoteKey.Ble
             {
                 lock (_sessions)
                 {
-                    foreach (var session in _sessions.Values) session.ResetKeys();
+                    foreach (var session in _sessions.Values)
+                    {
+                        lock (session.Gate) session.ResetKeys();
+                    }
                     _sessions.Clear();
                 }
 

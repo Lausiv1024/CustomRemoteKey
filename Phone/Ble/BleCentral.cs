@@ -81,6 +81,19 @@ internal sealed class BleCentral
     byte[] _sessionKey;
 
     /// <summary>
+    /// 次に Control を送るときのカウンタ。**同じセッション鍵で同じ値を二度使うと
+    /// GCM が破れる**ので、増やすところと暗号化するところは必ず
+    /// <see cref="_writeLock"/> の中で行う。
+    /// </summary>
+    ulong _sendCounter;
+
+    /// <summary>最後に受け入れた State のカウンタ。これ以下は破棄する。</summary>
+    ulong _lastReceivedCounter;
+
+    /// <summary>受信カウンタを触るときのロック。通知は BLE のスレッドから来る。</summary>
+    readonly object _receiveGate = new();
+
+    /// <summary>
     /// PC がこの接続を認証したか。false の間、PC は Control を黙って捨てる。
     /// </summary>
     public bool IsAuthenticated => _sessionKey is not null;
@@ -770,6 +783,11 @@ internal sealed class BleCentral
 
     void ClearSessionKey()
     {
+        // セッション鍵が変わるのでカウンタも 0 に戻してよい。
+        // (鍵が同じままカウンタだけ巻き戻すのは絶対に駄目)
+        _sendCounter = 0;
+        lock (_receiveGate) _lastReceivedCounter = 0;
+
         if (_sessionKey is null) return;
         System.Security.Cryptography.CryptographicOperations.ZeroMemory(_sessionKey);
         _sessionKey = null;
@@ -777,8 +795,32 @@ internal sealed class BleCentral
 
     void OnStateUpdated(object sender, CharacteristicUpdatedEventArgs e)
     {
-        var data = e.Characteristic.Value;
-        if (data is null || data.Length == 0) return;
+        var frame = e.Characteristic.Value;
+        if (frame is null || frame.Length == 0) return;
+
+        var key = _sessionKey;
+        if (key is null)
+        {
+            Report("セッション未確立のまま State が届いたので破棄しました。");
+            return;
+        }
+
+        if (!CrkCrypto.TryOpen(key, CrkCrypto.DirectionState, frame, out var data, out var counter))
+        {
+            Report("State を復号できませんでした。破棄します。");
+            return;
+        }
+
+        // 同じカウンタの再送は必ず捨てる。盗み見たフレームの流し直しを防ぐ。
+        lock (_receiveGate)
+        {
+            if (counter <= _lastReceivedCounter)
+            {
+                Report($"巻き戻った State を破棄しました (counter={counter}, 直前={_lastReceivedCounter})。");
+                return;
+            }
+            _lastReceivedCounter = counter;
+        }
 
         Report($"State 受信: {Convert.ToHexString(data)}");
         StateReceived?.Invoke(data);
@@ -848,13 +890,35 @@ internal sealed class BleCentral
         }
     }
 
-    /// <summary>キープアライブと UI からの送信が重ならないように直列化する。</summary>
+    /// <summary>
+    /// Control を暗号化して送る。
+    ///
+    /// キープアライブと UI からの送信が重ならないよう直列化する。
+    /// この直列化は取りこぼし対策であると同時に、**カウンタが飛び番・重複しないための
+    /// 保証**でもある。Control を送る経路はすべてここを通すこと。
+    /// </summary>
     async Task WriteControlAsync(byte[] payload)
     {
         await _writeLock.WaitAsync();
         try
         {
-            await _control.WriteAsync(payload);
+            var key = _sessionKey;
+            if (key is null)
+            {
+                Report("セッションが確立していないので送信しません。");
+                return;
+            }
+
+            // ここまで来ることはまずないが、カウンタを一周させると nonce が
+            // 再利用されて鍵が破れる。回るくらいなら送らない。
+            if (_sendCounter == ulong.MaxValue)
+            {
+                Report("Control のカウンタが上限に達しました。繋ぎ直してください。");
+                return;
+            }
+
+            await _control.WriteAsync(
+                CrkCrypto.Seal(key, CrkCrypto.DirectionControl, ++_sendCounter, payload));
         }
         finally
         {
@@ -868,7 +932,9 @@ internal sealed class BleCentral
 
         try
         {
-            await _control.WriteAsync(CrkProtocol.ProfileChange(profile));
+            // 以前はここだけ _writeLock を通さず直接書いていた。Phase 5d 以降は
+            // カウンタの採番がずれて nonce の再利用に繋がるので、必ず経路を揃える。
+            await WriteControlAsync(CrkProtocol.ProfileChange(profile));
             Report($"送信 プロファイル切替 -> {profile}");
         }
         catch (Exception ex)
