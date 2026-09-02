@@ -160,12 +160,15 @@ namespace Phone
         {
             // 認証済みかどうかは黙って隠さない。未認証だと PC がボタンを捨てるので、
             // 「繋がっているのに効かない」の理由がここに出ていないと分からなくなる。
+            string name = _pairedPc?.Name;
+            if (string.IsNullOrWhiteSpace(name)) name = "PC";
+
             if (_ble.IsConnected)
-                ConnectionState.Text = _ble.IsAuthenticated ? "接続済み" : "接続済み (未認証)";
+                ConnectionState.Text = _ble.IsAuthenticated ? $"接続済み ({name})" : $"接続済み ({name} / 未認証)";
             else if (_pairedPc is null)
                 ConnectionState.Text = "未接続 (未ペアリング)";
             else
-                ConnectionState.Text = $"未接続 ({_pairedPc.Name})";
+                ConnectionState.Text = $"未接続 ({name})";
 
             ConnectButton.Text = _ble.IsConnected ? "切断" : "接続";
         }
@@ -249,8 +252,18 @@ namespace Phone
             DeviceDisplay.Current.KeepScreenOn = true;
             UpdateConnectionState();
 
-            // ペアリング画面から戻ってきた直後も拾えるよう、表示のたびに読み直す
-            _pairedPc = await PairingStore.LoadAsync();
+            // ペアリングや PC の切り替えから戻ってきた直後も拾えるよう、
+            // 表示のたびに読み直す。
+            _pairedPc = await PairingStore.LoadSelectedAsync();
+
+            // 設定画面でつなぐ相手を変えたのに、繋ぎっぱなしだと前の PC を
+            // 操作し続けてしまう。相手が変わっていたら先に切る。
+            if (_ble.IsConnected && _ble.ConnectedAddress != _pairedPc?.BleAddress)
+            {
+                AppendLog("つなぐ相手が変わったので切断します。");
+                await _ble.DisconnectAsync();
+            }
+
             UpdateConnectionState();
         }
 

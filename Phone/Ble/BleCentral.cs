@@ -62,6 +62,12 @@ internal sealed class BleCentral
     PairedPc _paired;
 
     /// <summary>
+    /// 今つないでいる PC の BLE アドレス。未接続なら null。
+    /// 設定画面から「今つないでいる相手かどうか」を見るのに使う。
+    /// </summary>
+    public string ConnectedAddress { get; private set; }
+
+    /// <summary>
     /// Auth の応答を 1 通だけ待つための受け皿。
     /// 期待していない opcode の通知で起こされないよう、待っている種類も持つ。
     /// </summary>
@@ -163,6 +169,7 @@ internal sealed class BleCentral
         if (device is null) return false;
 
         _paired = pc;
+        ConnectedAddress = bleAddress;
 
         // PC 側アプリが再起動すると GATT のハンドルが変わる。Android は古いハンドルを
         // キャッシュしており、そのまま繋ぐと読み書きが黙って捨てられる (時々出る
@@ -980,6 +987,7 @@ internal sealed class BleCentral
 
         // 切断したらセッション鍵は捨てる。繋ぎ直したら 1 から張り直す。
         ClearSessionKey();
+        ConnectedAddress = null;
 
         _state = null;
         _control = null;

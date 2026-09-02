@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace Phone.Ble.Security;
 
 /// <summary>ペアリング済みの PC 1 台分。</summary>
@@ -9,33 +12,106 @@ internal sealed class PairedPc
     public byte[] PairingKey { get; init; }
 }
 
+/// <summary>Preferences に並べて置く分。長期鍵はここに入れない。</summary>
+internal sealed class StoredPc
+{
+    public string Id { get; set; }
+    public string Name { get; set; }
+    public string Address { get; set; }
+}
+
 /// <summary>
-/// ペアリング結果の保存先。
+/// 反射に頼らない JSON の入り口。Release ビルドのトリミングで
+/// シリアライザが消えないようにするため、ソース生成を使う。
+/// </summary>
+[JsonSerializable(typeof(List<StoredPc>))]
+internal partial class PairingStoreJson : JsonSerializerContext
+{
+}
+
+/// <summary>
+/// ペアリング結果の保存先 (Phase 5e で複数台に対応)。
 ///
 /// 長期鍵 (PairingKey) だけは <see cref="SecureStorage"/> に置く。Android では
 /// KeyStore に紐づいた暗号化領域になるので、他アプリから読めない。
 /// 表示名と BLE アドレスは秘密ではないので Preferences で足りる。
 ///
-/// TODO Phase 5e: 複数台の PC を登録できるようにする。今は 1 台だけ覚える。
+/// 一覧と「今選んでいる PC」は Preferences 側で持つ。鍵はアドレスを見て
+/// SecureStorage から引く。
 /// </summary>
 internal static class PairingStore
 {
-    const string KeyAddress = "crk.pc.address";
-    const string KeyName = "crk.pc.name";
-    const string KeyDeviceId = "crk.pc.deviceId";
+    const string KeyList = "crk.pc.list";
+    const string KeySelected = "crk.pc.selected";
     const string SecureKeyPrefix = "crk.pairingKey.";
 
+    // Phase 5d までの 1 台だけ覚えていた頃のキー。移行にだけ使う。
+    const string LegacyAddress = "crk.pc.address";
+    const string LegacyName = "crk.pc.name";
+    const string LegacyDeviceId = "crk.pc.deviceId";
+
+    /// <summary>今つなぐ相手として選ばれている PC の BLE アドレス。未選択なら null。</summary>
+    public static string SelectedAddress => Preferences.Default.Get(KeySelected, null as string);
+
+    /// <summary>
+    /// 登録済みの PC を鍵抜きで並べる。一覧表示用。
+    /// </summary>
+    public static IReadOnlyList<StoredPc> List()
+    {
+        MigrateLegacy();
+        return ReadList();
+    }
+
+    /// <summary>
+    /// 選ばれている PC を鍵込みで読む。選ばれていなければ、登録が 1 台だけなら
+    /// それを返す (選び忘れで繋がらなくなるのを防ぐ)。
+    /// </summary>
+    public static async Task<PairedPc> LoadSelectedAsync()
+    {
+        var list = List();
+        if (list.Count == 0) return null;
+
+        string address = SelectedAddress;
+        var target = list.FirstOrDefault(p => p.Address == address) ?? (list.Count == 1 ? list[0] : null);
+        if (target is null) return null;
+
+        return await LoadAsync(target);
+    }
+
+    /// <summary>一覧の 1 件を鍵込みにする。鍵が取り出せなければ null。</summary>
+    public static async Task<PairedPc> LoadAsync(StoredPc stored)
+    {
+        try
+        {
+            string encoded = await SecureStorage.Default.GetAsync(SecureKeyPrefix + stored.Address);
+            if (string.IsNullOrEmpty(encoded)) return null;
+
+            Guid.TryParse(stored.Id, out var deviceId);
+            return new PairedPc
+            {
+                DeviceId = deviceId,
+                Name = stored.Name,
+                BleAddress = stored.Address,
+                PairingKey = Convert.FromBase64String(encoded),
+            };
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Pairing] 鍵の読み込みに失敗: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// ペアリング結果を保存し、その PC を選択状態にする。
+    /// 同じアドレスが既にあれば置き換える (ペアリングし直したとき)。
+    /// </summary>
     public static async Task<bool> SaveAsync(PairedPc pc)
     {
         try
         {
             await SecureStorage.Default.SetAsync(
                 SecureKeyPrefix + pc.BleAddress, Convert.ToBase64String(pc.PairingKey));
-
-            Preferences.Default.Set(KeyAddress, pc.BleAddress);
-            Preferences.Default.Set(KeyName, pc.Name ?? "");
-            Preferences.Default.Set(KeyDeviceId, pc.DeviceId.ToString());
-            return true;
         }
         catch (Exception ex)
         {
@@ -44,43 +120,100 @@ internal static class PairingStore
             System.Diagnostics.Debug.WriteLine($"[Pairing] 保存に失敗: {ex.Message}");
             return false;
         }
+
+        var list = ReadList().ToList();
+        list.RemoveAll(p => p.Address == pc.BleAddress);
+        list.Add(new StoredPc
+        {
+            Id = pc.DeviceId.ToString(),
+            Name = pc.Name ?? "",
+            Address = pc.BleAddress,
+        });
+
+        WriteList(list);
+        Select(pc.BleAddress);
+        return true;
     }
 
-    public static async Task<PairedPc> LoadAsync()
+    /// <summary>つなぐ相手を選ぶ。</summary>
+    public static void Select(string bleAddress)
     {
-        string address = Preferences.Default.Get(KeyAddress, null as string);
-        if (string.IsNullOrEmpty(address)) return null;
+        if (string.IsNullOrEmpty(bleAddress)) Preferences.Default.Remove(KeySelected);
+        else Preferences.Default.Set(KeySelected, bleAddress);
+    }
 
+    /// <summary>登録を消す。鍵も SecureStorage から消す。</summary>
+    public static void Remove(string bleAddress)
+    {
         try
         {
-            string encoded = await SecureStorage.Default.GetAsync(SecureKeyPrefix + address);
-            if (string.IsNullOrEmpty(encoded)) return null;
-
-            Guid.TryParse(Preferences.Default.Get(KeyDeviceId, ""), out var deviceId);
-
-            return new PairedPc
-            {
-                DeviceId = deviceId,
-                Name = Preferences.Default.Get(KeyName, ""),
-                BleAddress = address,
-                PairingKey = Convert.FromBase64String(encoded),
-            };
+            SecureStorage.Default.Remove(SecureKeyPrefix + bleAddress);
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"[Pairing] 読み込みに失敗: {ex.Message}");
-            return null;
+            System.Diagnostics.Debug.WriteLine($"[Pairing] 鍵の削除に失敗: {ex.Message}");
+        }
+
+        var list = ReadList().ToList();
+        list.RemoveAll(p => p.Address == bleAddress);
+        WriteList(list);
+
+        // 選んでいた相手を消したら、残りが 1 台ならそれに移す。
+        if (SelectedAddress == bleAddress)
+            Select(list.Count == 1 ? list[0].Address : null);
+    }
+
+    static List<StoredPc> ReadList()
+    {
+        string json = Preferences.Default.Get(KeyList, null as string);
+        if (string.IsNullOrEmpty(json)) return new List<StoredPc>();
+
+        try
+        {
+            return JsonSerializer.Deserialize(json, PairingStoreJson.Default.ListStoredPc)
+                   ?? new List<StoredPc>();
+        }
+        catch (Exception ex)
+        {
+            // 壊れた一覧で起動できなくなるくらいなら、空として扱う。
+            // 鍵は SecureStorage 側に残るので、ペアリングし直せば復帰する。
+            System.Diagnostics.Debug.WriteLine($"[Pairing] 一覧の読み込みに失敗: {ex.Message}");
+            return new List<StoredPc>();
         }
     }
 
-    public static void Clear()
+    static void WriteList(List<StoredPc> list)
     {
-        string address = Preferences.Default.Get(KeyAddress, null as string);
-        if (!string.IsNullOrEmpty(address))
-            SecureStorage.Default.Remove(SecureKeyPrefix + address);
+        Preferences.Default.Set(KeyList,
+            JsonSerializer.Serialize(list, PairingStoreJson.Default.ListStoredPc));
+    }
 
-        Preferences.Default.Remove(KeyAddress);
-        Preferences.Default.Remove(KeyName);
-        Preferences.Default.Remove(KeyDeviceId);
+    /// <summary>
+    /// 1 台だけ覚えていた頃の保存内容を一覧に移す。
+    /// 鍵は同じ場所 (アドレス付きの SecureStorage) に入っているのでそのまま使える。
+    /// </summary>
+    static void MigrateLegacy()
+    {
+        string address = Preferences.Default.Get(LegacyAddress, null as string);
+        if (string.IsNullOrEmpty(address)) return;
+
+        var list = ReadList().ToList();
+        if (!list.Any(p => p.Address == address))
+        {
+            list.Add(new StoredPc
+            {
+                Id = Preferences.Default.Get(LegacyDeviceId, ""),
+                Name = Preferences.Default.Get(LegacyName, ""),
+                Address = address,
+            });
+            WriteList(list);
+        }
+
+        if (string.IsNullOrEmpty(SelectedAddress)) Select(address);
+
+        Preferences.Default.Remove(LegacyAddress);
+        Preferences.Default.Remove(LegacyName);
+        Preferences.Default.Remove(LegacyDeviceId);
+        System.Diagnostics.Debug.WriteLine("[Pairing] 1 台だけの保存内容を一覧へ移しました。");
     }
 }

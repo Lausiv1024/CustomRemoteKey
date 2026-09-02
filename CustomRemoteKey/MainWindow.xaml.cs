@@ -151,7 +151,14 @@ namespace CustomRemoteKey
             if (SelectDevice.ContextMenu == null)
             {
                 SelectDevice.ContextMenu = new ContextMenu();
-                SelectDevice.Click += (s, e) => SelectDevice.ContextMenu.IsOpen = true;
+                // 開くたびに組み直す。チェックの位置や削除の一覧が常に最新になる。
+                // (項目の Click ハンドラの中から組み直すと、自分が乗っている
+                //  コレクションを消すことになるので、開く側でやる)
+                SelectDevice.Click += (s, e) =>
+                {
+                    BuildDeviceMenu();
+                    SelectDevice.ContextMenu.IsOpen = true;
+                };
             }
             SelectDevice.ContextMenu.Items.Clear();
 
@@ -162,13 +169,67 @@ namespace CustomRemoteKey
 
             foreach (var device in config.Devices)
                 AddDeviceMenuItem(device);
+
+            // 削除は誤爆すると再ペアリングになるので、一段奥に置く。
+            SelectDevice.ContextMenu.Items.Add(new Separator());
+            var remove = new MenuItem { Header = "登録の削除" };
+            foreach (var device in config.Devices)
+            {
+                var target = device;
+                var entry = new MenuItem { Header = device.Name };
+                entry.Click += (s, e) => RemoveDevice(target);
+                remove.Items.Add(entry);
+            }
+            SelectDevice.ContextMenu.Items.Add(remove);
         }
 
         void AddDeviceMenuItem(DeviceConfig device)
         {
-            var item = new MenuItem { Header = device.Name };
+            var item = new MenuItem
+            {
+                Header = device.Name,
+                IsCheckable = true,
+                IsChecked = device == currentDevice,
+            };
             item.Click += (s, e) => SwitchDevice(device);
             SelectDevice.ContextMenu.Items.Add(item);
+        }
+
+        /// <summary>
+        /// ペアリング済みデバイスの登録を消す。
+        /// 割り当てたボタンの設定ごと消えるので、必ず確認を取る。
+        /// </summary>
+        void RemoveDevice(DeviceConfig device)
+        {
+            var answer = MessageBox.Show(
+                string.Format(
+                    "「{0}」の登録を削除します。\n\n"
+                    + "このデバイスに割り当てたボタンの設定も一緒に消えます。\n"
+                    + "もう一度使うには、スマホ側からペアリングし直す必要があります。",
+                    device.Name),
+                "登録の削除", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+            if (answer != MessageBoxResult.OK) return;
+
+            config.Devices.Remove(device);
+
+            // 繋ぎっぱなしのスマホがそのまま操作を続けられないよう、その場で打ち切る。
+            ble.RevokeSessions(device.Id);
+
+            // 設定は「1台以上ある」前提で組んであるので、空にはしない。
+            if (config.Devices.Count == 0)
+                config.Devices.Add(DeviceConfig.CreateDefault("スマートフォン"));
+
+            if (currentDevice == device)
+                SwitchDevice(config.Devices[0]);
+
+            // ここでメニューは組み直さない。今まさにその項目の Click の中にいるので、
+            // 自分が乗っているコレクションを消すことになる。メニューは次に開くときに
+            // 組み直される。
+
+            // 削除は失いたくない操作なので、デバウンスを待たずに書き込む
+            saveDebounce.Stop();
+            SaveConfig();
+            Console.WriteLine("デバイスを削除しました: {0} ({1})", device.Name, device.Id);
         }
 
         /// <summary>

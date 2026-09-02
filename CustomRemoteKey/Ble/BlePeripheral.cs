@@ -620,6 +620,29 @@ namespace CustomRemoteKey.Ble
             return session;
         }
 
+        /// <summary>
+        /// あるデバイスIDのセッションを打ち切る。設定からデバイスを削除したときに使う。
+        ///
+        /// これが無いと、削除したのに繋ぎっぱなしのスマホがそのまま操作を続けられる。
+        /// 認証は接続時に一度だけなので、削除の効果は次の接続まで出ない。
+        /// </summary>
+        public void RevokeSessions(Guid deviceId)
+        {
+            int revoked = 0;
+            lock (_sessions)
+            {
+                foreach (var session in _sessions.Values)
+                {
+                    if (session.DeviceId != deviceId) continue;
+                    lock (session.Gate) session.ResetKeys();
+                    revoked++;
+                }
+            }
+
+            if (revoked > 0)
+                Report(string.Format("削除されたデバイスのセッションを {0} 件打ち切りました。", revoked));
+        }
+
         void OnGattSessionStatusChanged(GattSession sender, GattSessionStatusChangedEventArgs args)
         {
             if (args.Status != GattSessionStatus.Closed) return;

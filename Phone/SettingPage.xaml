@@ -1,11 +1,27 @@
-<?xml version="1.0" encoding="utf-8" ?>
+﻿<?xml version="1.0" encoding="utf-8" ?>
 <ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
-             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml" Disappearing="ContentPage_Disappearing"
-             x:Class="Phone.SettingPage" Loaded="ContentPage_Loaded_1"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="Phone.SettingPage"
+             Appearing="ContentPage_Appearing" Disappearing="ContentPage_Disappearing"
              Title="Setting">
-    <VerticalStackLayout Spacing="10" Margin="20">
-        <Button Text="PCの追加" Clicked="Button_Clicked"/>
-        <Label x:Name="DeviceName"/>
-        <Label x:Name="UserName"/>
-    </VerticalStackLayout>
+    <ScrollView>
+        <VerticalStackLayout Spacing="12" Margin="20">
+
+            <Label Text="登録済みのPC" FontAttributes="Bold" FontSize="16"/>
+            <Label Text="タップすると、つなぐ相手を切り替えます。" FontSize="12" Opacity="0.7"/>
+
+            <Label x:Name="EmptyHint" IsVisible="False" FontSize="13"
+                   Text="まだ登録されていません。下の「PCの追加」から、PC の「デバイスの追加」に出る QR を読み取ってください。"/>
+
+            <!-- 行はコードで組み立てる。MainPage のボタンデッキと同じやり方。 -->
+            <VerticalStackLayout x:Name="PcList" Spacing="0"/>
+
+            <Button Text="PCの追加" Clicked="Button_Clicked" Margin="0,8,0,0"/>
+
+            <BoxView HeightRequest="1" Opacity="0.2" Margin="0,12"/>
+
+            <Label x:Name="DeviceName" FontSize="12"/>
+            <Label x:Name="UserName" FontSize="12"/>
+        </VerticalStackLayout>
+    </ScrollView>
 </ContentPage>
