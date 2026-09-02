@@ -51,10 +51,23 @@ internal sealed class BleCentral
     /// </summary>
     static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// 何回続けて応答が無かったら切断するか。
+    ///
+    /// **1 回で切ってはいけない。** グリッドを組み直す間 UI スレッドが塞がると
+    /// 読み取りが 3 秒に間に合わず、生きている接続を自分で落としてしまう。
+    /// (実機で発生: 10×10 = 100 ボタンの構築中に切断した)
+    /// 3 回なら、本当に死んでいる場合でも 15 秒以内には気づける。
+    /// </summary>
+    const int HeartbeatFailuresBeforeDisconnect = 3;
+
     readonly HashSet<(int Profile, int ButtonId)> _held = new();
     readonly SemaphoreSlim _writeLock = new(1, 1);
     System.Threading.Timer _keepalive;
     System.Threading.Timer _heartbeat;
+
+    /// <summary>連続で応答が無かった回数。成功したら 0 に戻す。</summary>
+    int _heartbeatFailures;
     ICharacteristic _info;
     ICharacteristic _auth;
 
@@ -198,6 +211,24 @@ internal sealed class BleCentral
     }
 
     /// <summary>
+    /// Plugin.BLE の「相手が LE 対応か」の事前チェック。**必ず false にする。**
+    ///
+    /// Android は一度もスキャンしていないアドレスの BluetoothDeviceType を Unknown と
+    /// 答える。チェックを有効にすると Plugin.BLE はそこで接続を拒否するので、
+    /// **QR を読んだ直後の初回ペアリングが必ず失敗する** (アドレスは QR から
+    /// 分かっているのにスキャンしないと繋げない、という矛盾になる)。
+    ///
+    /// 実機で判明: Pixel 7a では Phase 2b のスキャンで型が学習済みだったため
+    /// 表面化せず、まっさらな Galaxy Tab S9 FE で初めて出た。
+    ///   「Device 00000000-0000-0000-0000-cc4740fd0c35 does not support BLE,
+    ///     type is Unknown.」
+    ///
+    /// 相手が BLE ペリフェラルであることは QR の時点で分かっているので、
+    /// このチェックに用は無い。繋がらなければ例外で分かる。
+    /// </summary>
+    const bool CheckIsLeDeviceType = false;
+
+    /// <summary>
     /// BLE アドレスから直接繋ぐ。失敗しても null を返すだけで、呼び出し側はスキャンに落ちる。
     /// </summary>
     async Task<IDevice> TryGetKnownDeviceAsync(string bleAddress, CancellationToken ct)
@@ -214,7 +245,7 @@ internal sealed class BleCentral
 
             var device = await _adapter.ConnectToKnownDeviceAsync(
                 deviceId.Value,
-                new ConnectParameters(false, true, ConnectionParameterSet.Balanced, true),
+                new ConnectParameters(false, true, ConnectionParameterSet.Balanced, CheckIsLeDeviceType),
                 timeout.Token);
 
             Report("アドレス直結に成功しました。");
@@ -238,7 +269,7 @@ internal sealed class BleCentral
                 // forceBleTransport: BR/EDR ではなく BLE で繋ぐことを明示する
                 await _adapter.ConnectToDeviceAsync(
                     device,
-                    new ConnectParameters(false, true, ConnectionParameterSet.Balanced, true),
+                    new ConnectParameters(false, true, ConnectionParameterSet.Balanced, CheckIsLeDeviceType),
                     ct);
             }
             _device = device;
@@ -304,6 +335,7 @@ internal sealed class BleCentral
 
             _keepalive = new System.Threading.Timer(
                 OnKeepaliveTick, null, KeepaliveInterval, KeepaliveInterval);
+            _heartbeatFailures = 0;
             _heartbeat = new System.Threading.Timer(
                 OnHeartbeatTick, null, HeartbeatInterval, HeartbeatInterval);
 
@@ -417,11 +449,17 @@ internal sealed class BleCentral
 
         // Windows の GattServiceProvider はカスタムサービスの UUID を
         // アドバタイズに載せない。よって「接続してサービスを列挙する」でしか判定できない。
-        // 名前を持つ端末を電波の強い順に試す。
+        //
+        // **名前で絞ってはいけない。** PC 側は 31 バイトの枠に収めるため
+        // IsDiscoverable=false で広告しており、名前を載せていない。
+        // 名前のある端末だけを試すと、**自分の PC は絶対に候補に入らない**。
+        // (実機で判明: まっさらな Galaxy Tab S9 FE で初回ペアリングが通らず、
+        //  スキャンで見えていた RSSI=-46 の「名前なし」が PC 本体だった)
+        //
+        // 電波の強い順に試す。PC は目の前にあるはずなので上位に来る。
         var probeTargets = candidates.Values
-            .Where(d => !string.IsNullOrEmpty(d.Name))
             .OrderByDescending(d => d.Rssi)
-            .Take(5)
+            .Take(8)
             .ToList();
 
         Report($"{candidates.Count} 台を検出。うち {probeTargets.Count} 台に接続して確認します。");
@@ -429,14 +467,14 @@ internal sealed class BleCentral
         foreach (var d in probeTargets)
         {
             if (ct.IsCancellationRequested) break;
-            Report($"  確認中: {d.Name} (RSSI={d.Rssi})");
+            Report($"  確認中: {d.Name ?? "(名前なし)"} {d.Id} (RSSI={d.Rssi})");
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(10));
 
                 await _adapter.ConnectToDeviceAsync(
-                    d, new ConnectParameters(false, true, ConnectionParameterSet.Balanced, true), timeout.Token);
+                    d, new ConnectParameters(false, true, ConnectionParameterSet.Balanced, CheckIsLeDeviceType), timeout.Token);
 
                 var svc = await d.GetServiceAsync(CrkProtocol.ServiceUuid, timeout.Token);
                 if (svc is null)
@@ -513,10 +551,20 @@ internal sealed class BleCentral
             var result = await info.ReadAsync(timeout.Token);
             if (result.data is null)
                 throw new InvalidOperationException("応答が空です");
+
+            _heartbeatFailures = 0;
         }
         catch (Exception ex)
         {
-            Report($"PC からの応答がありません ({ex.Message})。切断します。");
+            int failures = ++_heartbeatFailures;
+            if (failures < HeartbeatFailuresBeforeDisconnect)
+            {
+                // UI の組み直しなどで一時的に間に合わなかっただけかもしれない。
+                Report($"PC からの応答がありません ({ex.Message})。{failures}/{HeartbeatFailuresBeforeDisconnect} 回目。");
+                return;
+            }
+
+            Report($"PC からの応答が {failures} 回続けてありません ({ex.Message})。切断します。");
             await DisconnectAsync();
         }
     }

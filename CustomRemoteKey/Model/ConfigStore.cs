@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -76,6 +76,11 @@ namespace CustomRemoteKey.Model
                 if (config == null) return CreateDefault();
 
                 config.Devices ??= new System.Collections.Generic.List<DeviceConfig>();
+
+                // **EnsureProfiles より先に移行する。** EnsureProfiles は Cols を
+                // 丸めてしまうので、保存時の列数で座標を振れなくなる。
+                Migrate(config);
+
                 foreach (var device in config.Devices)
                     device.EnsureProfiles();
 
@@ -92,6 +97,33 @@ namespace CustomRemoteKey.Model
                 TryBackupBrokenFile();
                 return CreateDefault();
             }
+        }
+
+        /// <summary>
+        /// 古いスキーマを今の形に移す (Phase 6b)。
+        ///
+        /// v1 は Buttons が行優先のフラットな配列で、添字が row*cols+col だった。
+        /// v2 では各ボタンが座標を持つので、**保存時の列数で座標を振り直す**。
+        /// </summary>
+        static void Migrate(AppConfig config)
+        {
+            if (config.Version >= AppConfig.CurrentVersion) return;
+
+            int moved = 0;
+            foreach (var device in config.Devices)
+            {
+                if (device?.Profiles == null) continue;
+                foreach (var profile in device.Profiles)
+                {
+                    if (profile == null) continue;
+                    profile.MigrateFromV1();
+                    moved += profile.Buttons?.Count ?? 0;
+                }
+            }
+
+            Console.WriteLine("設定を v{0} から v{1} へ移行しました (ボタン {2} 件を座標で持つ形に変更)",
+                config.Version, AppConfig.CurrentVersion, moved);
+            config.Version = AppConfig.CurrentVersion;
         }
 
         public static void Save(AppConfig config)

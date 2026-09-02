@@ -9,10 +9,18 @@ namespace Phone
         bool[,] hapticCooldown;
         private const int ProfileCount = 6;
 
-        // グリッドサイズの許容範囲 (Goal.md「Phase 6 の仕様」)。
-        // 範囲を守るのは PC 側 (ProfileConfig.EnsureSize)。ここは保険。
-        private const int MinCols = 1, MaxCols = 6;
-        private const int MinRows = 1, MaxRows = 8;
+        /// <summary>
+        /// 表示できるボタンの上限。**製品としての上限ではない** (Phase 6b)。
+        ///
+        /// 8×8 や、タブレットモードの 10×10 といった製品仕様は PC 側だけが持つ
+        /// (`ProfileConfig.EnsureSize`)。ここに同じ数字を置くと、モードが増えるたびに
+        /// 両側を揃える必要が出て、ずれた瞬間に「押したボタンと違うキーが発火する」
+        /// が復活する (buttonId = row*cols+col なので列数の食い違いは致命的)。
+        ///
+        /// この 256 は buttonId が 1 バイトである以上どうやっても超えられない天井で、
+        /// 壊れた値で画面を組もうとして固まるのを防ぐためだけにある。
+        /// </summary>
+        private const int MaxButtons = 256;
 
         // PC から 0x10 が来るまでの暫定値。接続すればすぐ上書きされる。
         private const int DefaultCols = 4;
@@ -87,16 +95,16 @@ namespace Phone
             // **列数は丸めない。** buttonId = row*cols+col なので、PC と違う列数で
             // 組むと押したボタンと違うキーが発火する。狭くて押しにくくても、
             // 間違ったキーを送るよりましなので PC の言うとおりに組む。
-            int wantCols = Math.Max(cols, MinCols);
+            int wantCols = Math.Clamp(cols, 1, MaxButtons);
 
-            // 行は丸めても id の対応は変わらない (見えなくなるだけ) ので、
-            // 画面からあふれる分は切る。
-            int wantRows = Math.Clamp(rows, MinRows, MaxRows);
+            // 行は切っても id の対応は変わらない (見えなくなるだけ) ので、
+            // 天井を超える分はこちらで削る。
+            int wantRows = Math.Max(rows, 1);
+            int roomForRows = Math.Max(1, MaxButtons / wantCols);
+            if (wantRows > roomForRows) wantRows = roomForRows;
 
-            if (wantCols > MaxCols)
-                AppendLog($"列が多すぎます ({wantCols})。押しにくいので PC 側で減らしてください。");
-            if (wantRows != rows)
-                AppendLog($"行が範囲外です ({rows})。{wantRows} 行に切り詰めました。");
+            if (wantCols != cols || wantRows != rows)
+                AppendLog($"グリッドが天井を超えています ({cols}x{rows})。{wantCols}x{wantRows} に切り詰めました。");
 
             // 中身があって同じサイズなら組み直さない。押下中のボタンを
             // 無駄に release してしまうため。

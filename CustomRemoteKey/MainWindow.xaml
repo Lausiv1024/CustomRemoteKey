@@ -59,6 +59,26 @@
                 </Grid>
                 <ui:SimpleStackPanel Grid.Column="1" Margin="10" Spacing="10">
 
+                    <!-- Phase 6b: グリッドサイズはプロファイルごと、上限はデバイスごと -->
+                    <TextBlock Text="グリッドサイズ (この面)"/>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition/>
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="GridCols" HorizontalAlignment="Stretch"
+                                  SelectionChanged="GridSize_SelectionChanged"/>
+                        <TextBlock Grid.Column="1" Text=" 列 × " VerticalAlignment="Center"/>
+                        <ComboBox Grid.Column="2" x:Name="GridRows" HorizontalAlignment="Stretch"
+                                  SelectionChanged="GridSize_SelectionChanged"/>
+                    </Grid>
+                    <!-- Click ではなく Checked/Unchecked。IsChecked がどう変わっても拾える -->
+                    <CheckBox x:Name="LargeGridCheck"
+                              Checked="LargeGrid_Changed" Unchecked="LargeGrid_Changed"
+                              Content="タブレットモード (10×10 まで)"/>
+                    <Separator/>
+
                     <TextBlock x:Name="ProfileName" Text="ボタン名"/>
                     <TextBox x:Name="ProfName" Text="" TextChanged="ProfName_TextChanged" KeyDown="ProfName_KeyDown"/>
                     <TextBlock Text="モード選択"/>

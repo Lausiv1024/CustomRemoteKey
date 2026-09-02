@@ -88,6 +88,8 @@ namespace CustomRemoteKey
             BuildDeviceMenu();
 
             SelectDevice.Content = currentDevice.Name;
+            // 起動時は SwitchDevice を通らないので、ここでも選択肢を作る
+            BuildGridSizeOptions();
             LoadProfile();
 
             hook = new KeyboardHook();
@@ -303,8 +305,112 @@ namespace CustomRemoteKey
             currentProfileMode = 0;
             selectedButtonId = -1;
             SelectDevice.Content = device.Name;
+            BuildGridSizeOptions();
             BuildProfileButtons();
             LoadProfile();
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 6b: グリッドサイズの変更
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 選択肢を組み直している間は true。ComboBox に値を入れると
+        /// SelectionChanged が飛ぶので、それを設定変更と取り違えないため。
+        /// </summary>
+        bool suppressGridEvents;
+
+        /// <summary>
+        /// 列数・行数の選択肢を、そのデバイスの上限に合わせて作り直す。
+        /// タブレットモードを切り替えたときにも呼ぶ。
+        /// </summary>
+        void BuildGridSizeOptions()
+        {
+            if (currentDevice == null) return;
+
+            suppressGridEvents = true;
+            try
+            {
+                LargeGridCheck.IsChecked = currentDevice.LargeGrid;
+
+                Fill(GridCols, DefaultLayout.MinCols, currentDevice.MaxCols, CurrentProfile.Cols);
+                Fill(GridRows, DefaultLayout.MinRows, currentDevice.MaxRows, CurrentProfile.Rows);
+            }
+            finally
+            {
+                suppressGridEvents = false;
+            }
+
+            static void Fill(ComboBox box, int min, int max, int current)
+            {
+                box.Items.Clear();
+                for (int v = min; v <= max; v++) box.Items.Add(v);
+                box.SelectedItem = Math.Clamp(current, min, max);
+            }
+        }
+
+        private void GridSize_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (suppressGridEvents || currentDevice == null) return;
+            if (GridCols.SelectedItem is not int cols) return;
+            if (GridRows.SelectedItem is not int rows) return;
+
+            var profile = CurrentProfile;
+            if (profile.Cols == cols && profile.Rows == rows) return;
+
+            profile.Cols = cols;
+            profile.Rows = rows;
+            // 変えた面だけ送り直す。全面を送ると 10×10 では数秒かかる。
+            ApplyGridChange(currentProfileMode,
+                string.Format("グリッドを {0}×{1} にしました (プロファイル {2})",
+                              cols, rows, currentProfileMode + 1));
+        }
+
+        private void LargeGrid_Changed(object sender, RoutedEventArgs e)
+        {
+            // BuildGridSizeOptions がチェックを入れ直すときにも飛んでくる。
+            // それを設定変更と取り違えない。
+            if (suppressGridEvents || currentDevice == null) return;
+
+            bool enabled = LargeGridCheck.IsChecked == true;
+            if (enabled == currentDevice.LargeGrid) return;
+            currentDevice.LargeGrid = enabled;
+
+            // 無効に戻すと上限を超えた面が縮む。**割り当ては座標で持っているので
+            // 消えない** (schema v2)。もう一度有効にすれば戻ってくる。
+            currentDevice.EnsureProfiles();
+
+            BuildGridSizeOptions();
+
+            // 上限を下げると複数の面が同時に縮みうるので、こちらは全面を送り直す。
+            ApplyGridChange(-1,
+                string.Format("タブレットモードを{0}にしました (上限 {1}×{2})",
+                              enabled ? "有効" : "無効",
+                              currentDevice.MaxCols, currentDevice.MaxRows));
+        }
+
+        /// <summary>
+        /// グリッドの形が変わったときの後始末。
+        ///
+        /// **押下中のボタンを必ず解除する。** buttonId は row*cols+col なので、
+        /// 列数が変わった瞬間に押下と解放が別のボタンを指しうる。放っておくと
+        /// キーが押しっぱなしで残る。
+        /// </summary>
+        void ApplyGridChange(int onlyProfile, string message)
+        {
+            ReleaseAllPressed();
+
+            selectedButtonId = -1;
+            BuildProfileButtons();
+            LoadProfile();
+
+            // スマホに新しい形を伝える。これが遅れるほど、
+            // スマホが古い列数で押下を送ってくる窓が開く。
+            SendLayout(onlyProfile);
+
+            saveDebounce.Stop();
+            SaveConfig();
+            Console.WriteLine(message);
         }
 
         Button GetControlButton(int buttonId) =>
@@ -319,7 +425,7 @@ namespace CustomRemoteKey
 
             selectedButtonId = (int)button.Tag;
 
-            var config = CurrentProfile.ButtonAt(selectedButtonId);
+            var config = CurrentProfile.Find(selectedButtonId);
             ProfName.Text = config?.Label ?? "";
             Profiles.SelectedIndex = BehaviourRegistry.IndexOf(config?.Behaviour);
             UpdateSettingUI(config?.Behaviour);
@@ -331,11 +437,12 @@ namespace CustomRemoteKey
             for (int id = 0; id < profile.ButtonCount; id++)
             {
                 var button = GetControlButton(id);
-                if (button != null) button.Content = profile.Buttons[id].Label;
+                // 未割り当てのボタンは空表示。座標で引くので列数を変えてもずれない。
+                if (button != null) button.Content = profile.Find(id)?.Label ?? "";
             }
 
             if (NotSelected) return;
-            var config = profile.ButtonAt(selectedButtonId);
+            var config = profile.Find(selectedButtonId);
             ProfName.Text = config?.Label ?? "";
             Profiles.SelectedIndex = BehaviourRegistry.IndexOf(config?.Behaviour);
             UpdateSettingUI(config?.Behaviour);
@@ -362,7 +469,8 @@ namespace CustomRemoteKey
         {
             if (NotSelected) return;
 
-            var config = CurrentProfile.ButtonAt(selectedButtonId);
+            // 動作を割り当てる = ここで初めて実体が要る
+            var config = CurrentProfile.GetOrCreate(selectedButtonId);
             if (config == null) return;
 
             var entry = BehaviourRegistry.FromIndex(Profiles.SelectedIndex);
@@ -383,7 +491,7 @@ namespace CustomRemoteKey
         {
             if (NotSelected) return;
 
-            var config = CurrentProfile.ButtonAt(selectedButtonId);
+            var config = CurrentProfile.GetOrCreate(selectedButtonId);
             if (config == null) return;
 
             config.Label = ((TextBox)sender).Text;
@@ -403,7 +511,7 @@ namespace CustomRemoteKey
             e.Handled = true;
             if (NotSelected) return;
 
-            string label = CurrentProfile.ButtonAt(selectedButtonId)?.Label ?? "";
+            string label = CurrentProfile.Find(selectedButtonId)?.Label ?? "";
             bool truncated;
             var frame = CrkProtocol.ButtonLabel(currentProfileMode, selectedButtonId, label,
                                                 LabelBudget(), out truncated);
@@ -505,15 +613,19 @@ namespace CustomRemoteKey
         /// 空ラベルは送らずに帯域を節約し、代わりに LayoutBegin で
         /// スマホ側に一旦破棄させる。
         /// </summary>
-        void SendLayout()
+        /// <param name="onlyProfile">
+        /// 送る面。-1 なら全面。グリッドを変えたときは変えた面だけでよく、
+        /// 10×10 を埋めると全面の送信に数秒かかるので絞れるようにしてある。
+        /// </param>
+        void SendLayout(int onlyProfile = -1)
         {
             // 設定は UI スレッドで編集されるので、フレームの組み立てだけそちらで行い、
             // 送信は BLE のスレッドで続ける。
-            var frames = Dispatcher.Invoke(BuildLayoutFrames);
+            var frames = Dispatcher.Invoke(() => BuildLayoutFrames(onlyProfile));
             _ = SendLayoutAsync(frames);
         }
 
-        private List<byte[]> BuildLayoutFrames()
+        private List<byte[]> BuildLayoutFrames(int onlyProfile = -1)
         {
             var frames = new List<byte[]>();
             if (currentDevice == null) return frames;
@@ -522,12 +634,16 @@ namespace CustomRemoteKey
 
             for (int p = 0; p < currentDevice.Profiles.Count; p++)
             {
+                if (onlyProfile >= 0 && p != onlyProfile) continue;
+
                 var profile = currentDevice.Profiles[p];
                 frames.Add(CrkProtocol.LayoutBegin(p, profile.Cols, profile.Rows, profile.Sliders.Count));
 
-                for (int id = 0; id < profile.Buttons.Count; id++)
+                // グリッドの中だけを送る。外に出たボタンは設定には残っているが、
+                // スマホには存在しないので送っても貼る先が無い。
+                for (int id = 0; id < profile.ButtonCount; id++)
                 {
-                    string label = profile.Buttons[id].Label;
+                    string label = profile.Find(id)?.Label;
                     if (string.IsNullOrEmpty(label)) continue;
 
                     bool truncated;
@@ -575,10 +691,19 @@ namespace CustomRemoteKey
             if (currentDevice == null) return;
             if (profile < 0 || profile >= currentDevice.Profiles.Count) return;
 
-            var target = currentDevice.Profiles[profile].ButtonAt(buttonId);
-            if (target == null) return;
-
+            var target = currentDevice.Profiles[profile].Find(buttonId);
             var key = (profile, buttonId);
+
+            if (target == null)
+            {
+                // 未割り当て。press は無視でよいが、release は
+                // 押しっぱなしの後始末が要るので下まで通す。
+                if (pressed)
+                {
+                    Console.WriteLine("Button {0}/{1}: 未割り当て", profile, buttonId);
+                    return;
+                }
+            }
 
             if (pressed)
             {
@@ -620,6 +745,7 @@ namespace CustomRemoteKey
             ReleaseAllPressed();
 
             currentProfileMode = profile;
+            BuildGridSizeOptions();
             selectedButtonId = -1;
             BuildProfileButtons();
             LoadProfile();

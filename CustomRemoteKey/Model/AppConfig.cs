@@ -1,14 +1,23 @@
-﻿using CustomRemoteKey.Behaviours;
+using CustomRemoteKey.Behaviours;
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace CustomRemoteKey.Model
 {
     /// <summary>設定ファイルのルート。</summary>
     public sealed class AppConfig
     {
-        /// <summary>スキーマのバージョン。将来の移行判定に使う。</summary>
-        public int Version { get; set; } = 1;
+        /// <summary>
+        /// 今のスキーマのバージョン。
+        ///   1: Buttons が行優先のフラットな配列 (添字 = row*cols+col)
+        ///   2: Buttons が座標 (Col, Row) を持つ。空のボタンは保存しない (Phase 6b)
+        /// </summary>
+        public const int CurrentVersion = 2;
+
+        /// <summary>スキーマのバージョン。移行の判定に使う。</summary>
+        public int Version { get; set; } = CurrentVersion;
 
         public List<DeviceConfig> Devices { get; set; } = new List<DeviceConfig>();
     }
@@ -29,6 +38,20 @@ namespace CustomRemoteKey.Model
         public string BleAddress { get; set; }
         public string PairingKey { get; set; }
 
+        /// <summary>
+        /// 大きいグリッドを許可する (Phase 6b、UI 上は「タブレットモード」)。
+        ///
+        /// 画面の広さは端末の性質なのでプロファイルごとではなくデバイスごとに持つ。
+        /// 有効にすると上限が 8×8 から 10×10 に上がる。
+        /// </summary>
+        public bool LargeGrid { get; set; }
+
+        [JsonIgnore]
+        public int MaxCols => LargeGrid ? DefaultLayout.LargeMaxCols : DefaultLayout.MaxCols;
+
+        [JsonIgnore]
+        public int MaxRows => LargeGrid ? DefaultLayout.LargeMaxRows : DefaultLayout.MaxRows;
+
         public List<ProfileConfig> Profiles { get; set; } = new List<ProfileConfig>();
 
         public static DeviceConfig CreateDefault(string name)
@@ -46,7 +69,7 @@ namespace CustomRemoteKey.Model
             while (Profiles.Count < DefaultLayout.ProfileCount)
                 Profiles.Add(ProfileConfig.CreateDefault());
             foreach (var profile in Profiles)
-                profile.EnsureSize();
+                profile.EnsureSize(MaxCols, MaxRows);
         }
     }
 
@@ -56,47 +79,111 @@ namespace CustomRemoteKey.Model
         public int Cols { get; set; } = DefaultLayout.Cols;
         public int Rows { get; set; } = DefaultLayout.Rows;
 
+        /// <summary>
+        /// 割り当て済みのボタン。**座標 (Col, Row) で引く**。
+        ///
+        /// 添字ではなく座標で持つのは、列数を変えても割り当てが横にずれないため。
+        /// **グリッドの外に出たボタンもここに残す。** 縮めた分は画面から消えるだけで、
+        /// 広げ直せば戻ってくる (誤って縮めても失われない)。
+        /// 空のボタンは保存しない (隠れたボタンが溜まって設定ファイルが太るため)。
+        /// </summary>
         public List<ButtonConfig> Buttons { get; set; } = new List<ButtonConfig>();
 
-        //TODO Phase 6: 本数可変。動作の実装もそこで行う。
+        //TODO Phase 6c: 本数可変。動作の実装は 6d。
         public List<SliderConfig> Sliders { get; set; } = new List<SliderConfig>();
 
+        [JsonIgnore]
         public int ButtonCount => Cols * Rows;
 
         public static ProfileConfig CreateDefault()
         {
             var profile = new ProfileConfig();
-            profile.EnsureSize();
+            profile.EnsureSize(DefaultLayout.MaxCols, DefaultLayout.MaxRows);
             return profile;
         }
 
         /// <summary>
-        /// Buttons の要素数を Cols*Rows に合わせる。グリッド変更時にも使う。
+        /// グリッドサイズを範囲に収め、空のボタンを捨てる。
         ///
         /// **グリッドサイズの範囲を守るのはここ (PC が唯一の情報源)。**
         /// BLE 上の buttonId は row*cols+col なので、スマホ側で列数を丸めると
         /// 対応がずれて別のボタンが発火する。丸めるなら送り出す前にやる。
+        ///
+        /// **はみ出したボタンは消さない。** 縮めても割り当てを失わないため。
         /// </summary>
-        public void EnsureSize()
+        public void EnsureSize(int maxCols, int maxRows)
         {
             Buttons ??= new List<ButtonConfig>();
             Sliders ??= new List<SliderConfig>();
 
-            Cols = Math.Clamp(Cols, DefaultLayout.MinCols, DefaultLayout.MaxCols);
-            Rows = Math.Clamp(Rows, DefaultLayout.MinRows, DefaultLayout.MaxRows);
+            Cols = Math.Clamp(Cols, DefaultLayout.MinCols, maxCols);
+            Rows = Math.Clamp(Rows, DefaultLayout.MinRows, maxRows);
 
-            while (Buttons.Count < ButtonCount) Buttons.Add(new ButtonConfig());
-            if (Buttons.Count > ButtonCount) Buttons.RemoveRange(ButtonCount, Buttons.Count - ButtonCount);
+            Buttons.RemoveAll(b => b == null || b.IsEmpty);
         }
 
-        public ButtonConfig ButtonAt(int index) =>
-            index >= 0 && index < Buttons.Count ? Buttons[index] : null;
+        /// <summary>
+        /// 今のグリッドでの buttonId から割り当てを引く。未割り当てなら null。
+        /// </summary>
+        public ButtonConfig Find(int buttonId)
+        {
+            if (buttonId < 0 || buttonId >= ButtonCount) return null;
+            return FindAt(buttonId % Cols, buttonId / Cols);
+        }
+
+        public ButtonConfig FindAt(int col, int row) =>
+            Buttons?.FirstOrDefault(b => b != null && b.Col == col && b.Row == row);
+
+        /// <summary>
+        /// 編集用に引く。未割り当てなら作って登録する。
+        /// 中身が空のまま残ったものは次の <see cref="EnsureSize"/> で捨てられる。
+        /// </summary>
+        public ButtonConfig GetOrCreate(int buttonId)
+        {
+            if (buttonId < 0 || buttonId >= ButtonCount) return null;
+
+            var existing = Find(buttonId);
+            if (existing != null) return existing;
+
+            var created = new ButtonConfig
+            {
+                Col = buttonId % Cols,
+                Row = buttonId / Cols,
+            };
+            Buttons.Add(created);
+            return created;
+        }
+
+        /// <summary>
+        /// v1 (添字 = row*cols+col) の並びに座標を振る (Phase 6b の移行)。
+        /// **Cols を丸める前に呼ぶこと。** 保存時の列数で振らないと座標がずれる。
+        /// </summary>
+        public void MigrateFromV1()
+        {
+            Buttons ??= new List<ButtonConfig>();
+
+            int cols = Math.Max(Cols, 1);
+            for (int i = 0; i < Buttons.Count; i++)
+            {
+                if (Buttons[i] == null) continue;
+                Buttons[i].Col = i % cols;
+                Buttons[i].Row = i / cols;
+            }
+        }
     }
 
     public sealed class ButtonConfig
     {
+        /// <summary>グリッド上の位置 (Phase 6b)。列数を変えても割り当てがずれないよう座標で持つ。</summary>
+        public int Col { get; set; }
+        public int Row { get; set; }
+
         public string Label { get; set; } = "";
         public ButtonBehaviour Behaviour { get; set; }
+
+        /// <summary>ラベルも動作も無いなら保存する意味が無い。</summary>
+        [JsonIgnore]
+        public bool IsEmpty => string.IsNullOrEmpty(Label) && Behaviour == null;
     }
 
     public enum SliderMode
@@ -123,10 +210,21 @@ namespace CustomRemoteKey.Model
         public const int Rows = 5;
 
         // グリッドサイズの範囲 (Goal.md「Phase 6 の仕様」)。
-        // 上限はスマホの画面幅で押せる大きさの目安で、6b で実機を触って詰める。
         public const int MinCols = 1;
-        public const int MaxCols = 6;
         public const int MinRows = 1;
+
+        /// <summary>通常の上限。これ以上はスマホの画面幅で押せなくなる。</summary>
+        public const int MaxCols = 8;
         public const int MaxRows = 8;
+
+        /// <summary>LargeGrid (タブレットモード) を有効にしたときの上限。</summary>
+        public const int LargeMaxCols = 10;
+        public const int LargeMaxRows = 10;
+
+        /// <summary>
+        /// プロトコル上の天井。buttonId が 1 バイトなので、これ以上は表現できない。
+        /// 上の上限はすべてこの内側に収まっている (10×10 = 100)。
+        /// </summary>
+        public const int MaxButtons = 256;
     }
 }
