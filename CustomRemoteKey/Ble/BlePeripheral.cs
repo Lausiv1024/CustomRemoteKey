@@ -42,6 +42,28 @@ namespace CustomRemoteKey.Ble
         public static PairingResult Reject(byte status) => new PairingResult(status, Guid.Empty);
     }
 
+    /// <summary>スマホから届いたスライダーの操作 (Phase 6c)。</summary>
+    internal sealed class SliderEventArgs : EventArgs
+    {
+        public int Profile { get; private set; }
+        public int SliderId { get; private set; }
+
+        /// <summary>絶対値なら 0-255、相対値なら未使用。</summary>
+        public byte Value { get; private set; }
+
+        /// <summary>相対値の差分。絶対値なら未使用。</summary>
+        public sbyte DeltaValue { get; private set; }
+
+        /// <summary>true なら相対値 (delta)、false なら絶対値。</summary>
+        public bool IsDelta { get; private set; }
+
+        public static SliderEventArgs Absolute(int profile, int sliderId, byte value) =>
+            new SliderEventArgs { Profile = profile, SliderId = sliderId, Value = value, IsDelta = false };
+
+        public static SliderEventArgs Delta(int profile, int sliderId, sbyte delta) =>
+            new SliderEventArgs { Profile = profile, SliderId = sliderId, DeltaValue = delta, IsDelta = true };
+    }
+
     /// <summary>
     /// 接続してきたスマホ 1 台分のセッション状態 (Phase 5c)。
     ///
@@ -147,6 +169,9 @@ namespace CustomRemoteKey.Ble
         /// <summary>セッションの確立に成功したとき。引数はスマホのデバイスID。</summary>
         public event EventHandler<Guid> SessionEstablished;
         public event EventHandler<int> ProfileChangeRequested;
+
+        /// <summary>スマホでスライダーが動かされたとき (Phase 6c)。</summary>
+        public event EventHandler<SliderEventArgs> SliderEvent;
         public event EventHandler<string> Log;
 
         /// <summary>
@@ -832,6 +857,13 @@ namespace CustomRemoteKey.Ble
                         break;
                     case CrkProtocol.OpProfile:
                         ProfileChangeRequested?.Invoke(this, data[1]);
+                        break;
+                    case CrkProtocol.OpAnalog:
+                        SliderEvent?.Invoke(this, SliderEventArgs.Absolute(data[1], data[2], data[3]));
+                        break;
+                    case CrkProtocol.OpAnalogDelta:
+                        // int8 として読む。2 の補数のまま送られてくる。
+                        SliderEvent?.Invoke(this, SliderEventArgs.Delta(data[1], data[2], unchecked((sbyte)data[3])));
                         break;
                     case CrkProtocol.OpRequestLayout:
                         Report("レイアウトの再送要求を受けました。");

@@ -77,6 +77,13 @@
                     <CheckBox x:Name="LargeGridCheck"
                               Checked="LargeGrid_Changed" Unchecked="LargeGrid_Changed"
                               Content="タブレットモード (10×10 まで)"/>
+
+                    <!-- Phase 6c: スライダーは本数だけプロファイルごと、定義は各本 -->
+                    <TextBlock Text="スライダーの本数 (この面)"/>
+                    <ComboBox x:Name="SliderCountBox" HorizontalAlignment="Stretch"
+                              SelectionChanged="SliderCount_SelectionChanged"/>
+                    <!-- 行はコードで組む。本数で増減するため -->
+                    <ui:SimpleStackPanel x:Name="SliderRows" Spacing="6"/>
                     <Separator/>
 
                     <TextBlock x:Name="ProfileName" Text="ボタン名"/>

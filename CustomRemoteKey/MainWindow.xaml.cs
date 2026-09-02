@@ -335,11 +335,14 @@ namespace CustomRemoteKey
 
                 Fill(GridCols, DefaultLayout.MinCols, currentDevice.MaxCols, CurrentProfile.Cols);
                 Fill(GridRows, DefaultLayout.MinRows, currentDevice.MaxRows, CurrentProfile.Rows);
+                Fill(SliderCountBox, 0, DefaultLayout.MaxSliders, CurrentProfile.SliderCount);
             }
             finally
             {
                 suppressGridEvents = false;
             }
+
+            BuildSliderRows();
 
             static void Fill(ComboBox box, int min, int max, int current)
             {
@@ -364,6 +367,128 @@ namespace CustomRemoteKey
             ApplyGridChange(currentProfileMode,
                 string.Format("グリッドを {0}×{1} にしました (プロファイル {2})",
                               cols, rows, currentProfileMode + 1));
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 6c: スライダーの定義
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 本数ぶんのラベル欄とモード欄を組み直す。
+        /// 定義は本数を減らしても残るので、増やし直すと前の内容が戻る。
+        /// </summary>
+        void BuildSliderRows()
+        {
+            SliderRows.Children.Clear();
+            if (currentDevice == null) return;
+
+            var profile = CurrentProfile;
+            for (int i = 0; i < profile.SliderCount && i < profile.Sliders.Count; i++)
+            {
+                int sliderId = i;
+                var def = profile.Sliders[sliderId];
+
+                var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var label = new TextBox { Text = def.Label ?? "", Margin = new Thickness(0, 0, 6, 0) };
+                label.TextChanged += (s, e) =>
+                {
+                    def.Label = label.Text;
+                    MarkConfigDirty();
+                };
+                // ボタン名と同じで、Enter でその場でスマホへ反映できる
+                label.KeyDown += (s, e) =>
+                {
+                    if (e.Key != Key.Enter) return;
+                    e.Handled = true;
+                    PushSliderDef(sliderId);
+                };
+                Grid.SetColumn(label, 0);
+                row.Children.Add(label);
+
+                var mode = new ComboBox { Width = 80 };
+                mode.Items.Add("絶対");
+                mode.Items.Add("相対");
+                mode.SelectedIndex = def.Mode == SliderMode.Relative ? 1 : 0;
+                mode.SelectionChanged += (s, e) =>
+                {
+                    if (suppressGridEvents) return;
+                    def.Mode = mode.SelectedIndex == 1 ? SliderMode.Relative : SliderMode.Absolute;
+                    PushSliderDef(sliderId);
+                    saveDebounce.Stop();
+                    SaveConfig();
+                };
+                Grid.SetColumn(mode, 1);
+                row.Children.Add(mode);
+
+                SliderRows.Children.Add(new TextBlock { Text = string.Format("スライダー {0}", sliderId + 1) });
+                SliderRows.Children.Add(row);
+            }
+        }
+
+        /// <summary>1本ぶんの定義をスマホへ送る。</summary>
+        void PushSliderDef(int sliderId)
+        {
+            var def = CurrentProfile.SliderAt(sliderId);
+            if (def == null) return;
+
+            bool truncated;
+            var frame = CrkProtocol.SliderDef(currentProfileMode, sliderId, (byte)def.Mode,
+                                              def.Label ?? "", LabelBudget(), out truncated);
+            _ = ble.NotifyStateAsync(frame);
+            Console.WriteLine("スライダー定義を送信 {0}/{1}: {2} ({3}){4}",
+                currentProfileMode, sliderId, def.Label,
+                def.Mode == SliderMode.Relative ? "相対" : "絶対",
+                truncated ? " (切り詰め)" : "");
+        }
+
+        private void SliderCount_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (suppressGridEvents || currentDevice == null) return;
+            if (SliderCountBox.SelectedItem is not int count) return;
+
+            var profile = CurrentProfile;
+            if (profile.SliderCount == count) return;
+
+            profile.SliderCount = count;
+            BuildSliderRows();
+
+            // 本数は 0x10 に載るので、その面のレイアウトを送り直す
+            ApplyGridChange(currentProfileMode,
+                string.Format("スライダーを {0} 本にしました (プロファイル {1})",
+                              count, currentProfileMode + 1));
+        }
+
+        /// <summary>スマホでスライダーが動かされたとき。動作の実行は Phase 6d。</summary>
+        private void HandleSlider(Ble.SliderEventArgs e)
+        {
+            if (currentDevice == null) return;
+            if (e.Profile < 0 || e.Profile >= currentDevice.Profiles.Count) return;
+
+            var def = currentDevice.Profiles[e.Profile].SliderAt(e.SliderId);
+            if (def == null)
+            {
+                Console.WriteLine("Slider {0}/{1}: 未定義", e.Profile, e.SliderId);
+                return;
+            }
+
+            // 送られてきた種類と定義が食い違っていたら捨てる。スマホ側が古い定義の
+            // まま動かしている状態なので、そのまま動作させると別の意味になる。
+            bool wantDelta = def.Mode == SliderMode.Relative;
+            if (wantDelta != e.IsDelta)
+            {
+                Console.WriteLine("Slider {0}/{1}: 種類が食い違っています (定義={2} 受信={3})",
+                    e.Profile, e.SliderId, wantDelta ? "相対" : "絶対", e.IsDelta ? "相対" : "絶対");
+                return;
+            }
+
+            //TODO Phase 6d: def.Behaviour に流す (音量・スクロール)
+            if (e.IsDelta)
+                Console.WriteLine("Slider {0}/{1} 相対: {2:+#;-#;0}", e.Profile, e.SliderId, e.DeltaValue);
+            else
+                Console.WriteLine("Slider {0}/{1} 絶対: {2}", e.Profile, e.SliderId, e.Value);
         }
 
         private void LargeGrid_Changed(object sender, RoutedEventArgs e)
@@ -577,6 +702,7 @@ namespace CustomRemoteKey
             // それだと未認証の相手にボタン名が渡ってしまう。要求は Control 経由なので
             // 認証を通らないと届かない。接続のたびの二重送信もこれで無くなる。
             ble.LayoutRequested += (s, e) => SendLayout();
+            ble.SliderEvent += (s, e) => Dispatcher.Invoke(() => HandleSlider(e));
 
             stuckKeyWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             stuckKeyWatchdog.Tick += StuckKeyWatchdog_Tick;
@@ -637,7 +763,7 @@ namespace CustomRemoteKey
                 if (onlyProfile >= 0 && p != onlyProfile) continue;
 
                 var profile = currentDevice.Profiles[p];
-                frames.Add(CrkProtocol.LayoutBegin(p, profile.Cols, profile.Rows, profile.Sliders.Count));
+                frames.Add(CrkProtocol.LayoutBegin(p, profile.Cols, profile.Rows, profile.SliderCount));
 
                 // グリッドの中だけを送る。外に出たボタンは設定には残っているが、
                 // スマホには存在しないので送っても貼る先が無い。
@@ -651,6 +777,17 @@ namespace CustomRemoteKey
                     if (truncated)
                         Console.WriteLine("ラベルを {0} バイトに切り詰めました: {1}/{2} \"{3}\"",
                                           Math.Max(budget, 0), p, id, label);
+                }
+
+                for (int id = 0; id < profile.SliderCount && id < profile.Sliders.Count; id++)
+                {
+                    var def = profile.Sliders[id];
+                    bool sliderTruncated;
+                    frames.Add(CrkProtocol.SliderDef(p, id, (byte)def.Mode, def.Label ?? "",
+                                                     budget, out sliderTruncated));
+                    if (sliderTruncated)
+                        Console.WriteLine("スライダーのラベルを切り詰めました: {0}/{1} \"{2}\"",
+                                          p, id, def.Label);
                 }
 
                 frames.Add(CrkProtocol.LayoutEnd(p));

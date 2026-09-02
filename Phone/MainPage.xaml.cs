@@ -44,6 +44,48 @@ namespace Phone
         /// </summary>
         readonly Dictionary<Button, (int Profile, int ButtonId)> _held = new();
 
+        // ------------------------------------------------------------------
+        // Phase 6c: スライダー
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 送信の最短間隔。**最大 30 回/秒** (Goal.md「スライダーの送信規約」)。
+        /// UI の変更イベントを素通しすると BLE を溢れさせ、ボタン入力や
+        /// キープアライブを詰まらせる。
+        /// </summary>
+        private const int SliderSendIntervalMs = 33;
+
+        /// <summary>
+        /// 相対スライダーの振れ幅。delta は int8 なので ±127 が限界だが、
+        /// 1 回の delta を大きくしすぎると取りこぼしたときのズレが大きくなる。
+        /// </summary>
+        private const int RelativeRange = 100;
+
+        /// <summary>画面に出しているスライダー 1 本ぶん。</summary>
+        sealed class SliderView
+        {
+            public int Id;
+            public bool IsRelative;
+            public Label Caption;
+            public Slider Control;
+
+            /// <summary>絶対値で最後に送った値。変わっていなければ送らない。</summary>
+            public int LastSent = -1;
+
+            /// <summary>PC からの 0x15 を反映している間は true。送り返さないため。</summary>
+            public bool Applying;
+        }
+
+        readonly List<SliderView> _sliders = new();
+
+        /// <summary>PC から届いたスライダー定義。プロファイル別に持つ。</summary>
+        readonly Dictionary<(int Profile, int SliderId), (bool Relative, string Label)> _sliderDefs = new();
+
+        /// <summary>今つまんでいるスライダーの本数。0 になったら送信タイマーを止める。</summary>
+        int _slidersBeingDragged;
+
+        IDispatcherTimer _sliderTimer;
+
         private int ProfileMode = 0;
 
         readonly BleCentral _ble = new();
@@ -77,8 +119,9 @@ namespace Phone
 
             BuildDeck(DefaultCols, DefaultRows);
 
-            // スライダーは 6c でここに生える。0x10 の sliderCount で本数が決まるので、
-            // 見た目の場所取りも含めてそのときに入れる。
+            _sliderTimer = Dispatcher.CreateTimer();
+            _sliderTimer.Interval = TimeSpan.FromMilliseconds(SliderSendIntervalMs);
+            _sliderTimer.Tick += OnSliderTick;
 
             _ble.Log += AppendLog;
             _ble.StateReceived += OnStateReceived;
@@ -112,6 +155,7 @@ namespace Phone
                 return;
 
             ReleaseHeldButtons();
+            StopSliderSending();
 
             _cols = wantCols;
             _rows = wantRows;
@@ -141,6 +185,164 @@ namespace Phone
         }
 
         /// <summary>
+        /// スライダーを本数ぶん組み直す (Phase 6c)。UI スレッドで呼ぶこと。
+        ///
+        /// 本数は PC から 0x10 で届く。**スマホ側は本数をハードコードしない。**
+        /// 上限で丸めてもボタンと違って id の対応は崩れない (sliderId = 並び順で、
+        /// 減らせば末尾が消えるだけ) ので、ここで天井を掛けても安全。
+        /// </summary>
+        void BuildSliders(int count)
+        {
+            count = Math.Clamp(count, 0, CrkProtocol.MaxSliders);
+
+            if (count != _sliders.Count)
+            {
+                StopSliderSending();
+                SliderArea.Children.Clear();
+                _sliders.Clear();
+
+                for (int i = 0; i < count; i++)
+                {
+                    var view = new SliderView { Id = i };
+
+                    view.Caption = new Label { FontSize = 12, Opacity = 0.8 };
+
+                    view.Control = new Slider { Minimum = 0, Maximum = 255 };
+                    view.Control.ValueChanged += (s, e) => OnSliderValueChanged(view);
+                    view.Control.DragStarted += (s, e) => OnSliderDragStarted();
+                    view.Control.DragCompleted += (s, e) => OnSliderDragCompleted(view);
+
+                    SliderArea.Add(view.Caption);
+                    SliderArea.Add(view.Control);
+                    _sliders.Add(view);
+                }
+
+                SliderArea.IsVisible = count > 0;
+            }
+
+            ApplySliderDefs();
+        }
+
+        /// <summary>定義 (ラベルと種類) を今のプロファイルのものに貼り直す。</summary>
+        void ApplySliderDefs()
+        {
+            foreach (var view in _sliders)
+            {
+                bool relative = false;
+                string label = null;
+                if (_sliderDefs.TryGetValue((ProfileMode, view.Id), out var def))
+                {
+                    relative = def.Relative;
+                    label = def.Label;
+                }
+
+                view.IsRelative = relative;
+                view.Caption.Text = string.IsNullOrEmpty(label)
+                    ? $"スライダー {view.Id + 1}{(relative ? " (相対)" : "")}"
+                    : label;
+
+                view.Applying = true;
+                try
+                {
+                    if (relative)
+                    {
+                        // ジョグダイヤル型。中央が 0 で、離すと戻る。
+                        view.Control.Minimum = -RelativeRange;
+                        view.Control.Maximum = RelativeRange;
+                        view.Control.Value = 0;
+                    }
+                    else
+                    {
+                        view.Control.Minimum = 0;
+                        view.Control.Maximum = 255;
+                    }
+                    view.LastSent = -1;
+                }
+                finally
+                {
+                    view.Applying = false;
+                }
+            }
+        }
+
+        void OnSliderValueChanged(SliderView view)
+        {
+            // PC からの現在値を反映しているだけなら送り返さない。
+            // 送り返すと PC と往復して値が振動する。
+            if (view.Applying) return;
+
+            // ここでは送らない。タイマーが最新値だけを拾う (レート制限)。
+            if (!_sliderTimer.IsRunning) _sliderTimer.Start();
+        }
+
+        void OnSliderDragStarted()
+        {
+            _slidersBeingDragged++;
+            if (!_sliderTimer.IsRunning) _sliderTimer.Start();
+        }
+
+        void OnSliderDragCompleted(SliderView view)
+        {
+            if (_slidersBeingDragged > 0) _slidersBeingDragged--;
+
+            if (view.IsRelative)
+            {
+                // 離したら中央に戻す。戻した分は動作ではないので送らない。
+                view.Applying = true;
+                try { view.Control.Value = 0; }
+                finally { view.Applying = false; }
+            }
+            else
+            {
+                // **指を離した時点の値は必ず送る。** 絞りの都合で最終値が落ちると、
+                // PC 側の実際の値と表示がずれたままになる。
+                int value = (int)Math.Round(view.Control.Value);
+                view.LastSent = value;
+                _ = _ble.SendSliderAbsoluteAsync(ProfileMode, view.Id, (byte)Math.Clamp(value, 0, 255));
+                AppendLog($"送信 slider={view.Id} 絶対={value} (確定)");
+            }
+
+            if (_slidersBeingDragged == 0) StopSliderSending();
+        }
+
+        /// <summary>33ms ごとに、変化があったスライダーだけ送る。</summary>
+        void OnSliderTick(object sender, EventArgs e)
+        {
+            if (!_ble.IsConnected) { StopSliderSending(); return; }
+
+            foreach (var view in _sliders)
+            {
+                if (view.IsRelative)
+                {
+                    // ジョグダイヤル。中央から離れている間は送り続ける。
+                    int pos = (int)Math.Round(view.Control.Value);
+                    if (pos == 0) continue;
+                    _ = _ble.SendSliderDeltaAsync(ProfileMode, view.Id,
+                        (sbyte)Math.Clamp(pos, -127, 127));
+                }
+                else
+                {
+                    // 値が変わっていなければ送らない。
+                    int value = (int)Math.Round(view.Control.Value);
+                    if (value == view.LastSent) continue;
+                    view.LastSent = value;
+                    _ = _ble.SendSliderAbsoluteAsync(ProfileMode, view.Id,
+                        (byte)Math.Clamp(value, 0, 255));
+                }
+            }
+
+            // つまんでいないのに動きも無いなら止める
+            if (_slidersBeingDragged == 0 && _sliders.TrueForAll(v => !v.IsRelative || Math.Round(v.Control.Value) == 0))
+                StopSliderSending();
+        }
+
+        void StopSliderSending()
+        {
+            _slidersBeingDragged = 0;
+            if (_sliderTimer is not null && _sliderTimer.IsRunning) _sliderTimer.Stop();
+        }
+
+        /// <summary>
         /// 押下中のボタンを全て release する。グリッドを組み直す直前に呼ぶ。
         /// これを飛ばすと PC 側でキーが押しっぱなしになる。
         /// </summary>
@@ -160,7 +362,14 @@ namespace Phone
         void ApplyLayoutForCurrentProfile()
         {
             if (_layouts.TryGetValue(ProfileMode, out var layout))
+            {
                 BuildDeck(layout.Cols, layout.Rows);
+                BuildSliders(layout.SliderCount);
+            }
+            else
+            {
+                BuildSliders(0);
+            }
 
             RefreshLabels();
         }
@@ -181,13 +390,19 @@ namespace Phone
                     foreach (var key in _labels.Keys.Where(k => k.Profile == begin).ToList())
                         _labels.Remove(key);
 
+                    foreach (var key in _sliderDefs.Keys.Where(k => k.Profile == begin).ToList())
+                        _sliderDefs.Remove(key);
+
                     if (data.Length < 5) break;
 
-                    // ラベル (0x11) が来る前に組み直しておく。後だと貼る先が無い。
+                    // ラベル (0x11) と定義 (0x16) が来る前に組み直しておく。
+                    // 後だと貼る先が無い。
                     _layouts[begin] = (data[2], data[3], data[4]);
                     MainThread.BeginInvokeOnMainThread(() =>
                     {
-                        if (begin == ProfileMode) BuildDeck(data[2], data[3]);
+                        if (begin != ProfileMode) return;
+                        BuildDeck(data[2], data[3]);
+                        BuildSliders(data[4]);
                     });
                     break;
 
@@ -216,8 +431,62 @@ namespace Phone
                     });
                     break;
 
-                    //TODO Phase 6: 0x13 (プロファイル変更通知) は 6e、
-                    //              0x15/0x16 (スライダー) は 6c で対応する
+                case CrkProtocol.OpSliderDef:
+                    // [0]=opcode [1]=profile [2]=sliderId [3]=mode [4..]=UTF-8 のラベル
+                    if (data.Length < CrkProtocol.SliderDefHeaderBytes) return;
+                    int defProfile = data[1];
+                    int defSlider = data[2];
+                    bool defRelative = data[3] == CrkProtocol.SliderModeRelative;
+                    string defLabel = data.Length > CrkProtocol.SliderDefHeaderBytes
+                        ? System.Text.Encoding.UTF8.GetString(
+                            data, CrkProtocol.SliderDefHeaderBytes,
+                            data.Length - CrkProtocol.SliderDefHeaderBytes)
+                        : string.Empty;
+
+                    _sliderDefs[(defProfile, defSlider)] = (defRelative, defLabel);
+                    MainThread.BeginInvokeOnMainThread(() =>
+                    {
+                        if (defProfile == ProfileMode) ApplySliderDefs();
+                    });
+                    break;
+
+                case CrkProtocol.OpSliderValue:
+                    // [0]=opcode [1]=profile [2]=sliderId [3]=value
+                    // 他のアプリで音量が変わったときにツマミを合わせるためのもの。
+                    if (data.Length < 4) return;
+                    int valProfile = data[1];
+                    int valSlider = data[2];
+                    byte value = data[3];
+                    MainThread.BeginInvokeOnMainThread(() =>
+                    {
+                        if (valProfile != ProfileMode) return;
+                        ApplySliderValue(valSlider, value);
+                    });
+                    break;
+
+                    //TODO Phase 6: 0x13 (プロファイル変更通知) は 6e で対応する
+            }
+        }
+
+        /// <summary>
+        /// PC から届いた現在値をツマミに反映する。
+        /// **つまんでいる間は無視する。** 触っている指の下でツマミが飛ぶと操作できない。
+        /// </summary>
+        void ApplySliderValue(int sliderId, byte value)
+        {
+            var view = _sliders.Find(v => v.Id == sliderId);
+            if (view is null || view.IsRelative) return;
+            if (_slidersBeingDragged > 0) return;
+
+            view.Applying = true;
+            try
+            {
+                view.Control.Value = value;
+                view.LastSent = value;
+            }
+            finally
+            {
+                view.Applying = false;
             }
         }
 
@@ -310,6 +579,9 @@ namespace Phone
             var button = sender as Button;
             ProfileMode = Grid.GetColumn(button);
             HapticFeedback.Default.Perform(HapticFeedbackType.LongPress);
+
+            // 面が変わるとスライダーの意味も変わる。送りかけを止める。
+            StopSliderSending();
 
             // 面ごとにグリッドサイズが違うことがあるので、ラベルだけでなく形も貼り直す。
             ApplyLayoutForCurrentProfile();

@@ -128,7 +128,19 @@ namespace CustomRemoteKey.Ble
         // ------------------------------------------------------------------
         public const byte OpButton = 0x01;
         public const byte OpProfile = 0x02;
+        /// <summary>
+        /// スライダーの絶対値 (Phone -> PC)。[0x03][profile][sliderId][value 0-255]
+        /// ツマミの位置がそのまま値。取りこぼしても次の値で自己修復する。
+        /// </summary>
         public const byte OpAnalog = 0x03;
+
+        /// <summary>
+        /// スライダーの相対値 (Phone -> PC)。[0x04][profile][sliderId][delta int8]
+        ///
+        /// **取りこぼすとズレがそのまま残る** (絶対値と違って自己修復しない)。
+        /// 1 回の delta を大きくしすぎないこと。
+        /// </summary>
+        public const byte OpAnalogDelta = 0x04;
 
         /// <summary>
         /// レイアウトの再送要求。接続直後にスマホから送られる。
@@ -145,6 +157,34 @@ namespace CustomRemoteKey.Ble
         public const byte OpLayoutEnd = 0x12;
         public const byte OpProfileChanged = 0x13;
         public const byte OpError = 0x14;
+
+        /// <summary>
+        /// スライダーの定義 (PC -> Phone)。
+        ///   [0x16][profile][sliderId][mode][UTF-8 ラベル]
+        /// mode は 0=絶対 / 1=相対 (SliderMode と同じ値)。
+        /// 0x10〜0x12 の一括送信に混ぜて送る。
+        /// </summary>
+        public const byte OpSliderDef = 0x16;
+
+        /// <summary>
+        /// スライダーの現在値 (PC -> Phone)。[0x15][profile][sliderId][value]
+        ///
+        /// **絶対値スライダーのためにある。** 他のアプリが音量を変えたときに
+        /// ツマミが実際とずれたままになるのを防ぐ。相対値には送らない。
+        /// </summary>
+        public const byte OpSliderValue = 0x15;
+
+        /// <summary>1プロファイルに置けるスライダーの本数の上限。</summary>
+        public const int MaxSliders = 2;
+
+        /// <summary>スライダーのラベルの最大バイト数。ボタンより短くてよい。</summary>
+        public const int MaxSliderLabelBytes = 32;
+
+        /// <summary>SliderDef のヘッダ (opcode + profile + sliderId + mode)。</summary>
+        public const int SliderDefHeaderBytes = 4;
+
+        public const byte SliderModeAbsolute = 0;
+        public const byte SliderModeRelative = 1;
 
         public const int ProtocolVersion = 1;
 
@@ -216,6 +256,27 @@ namespace CustomRemoteKey.Ble
             Array.Copy(text, 0, payload, ButtonLabelHeaderBytes, text.Length);
             return payload;
         }
+
+        /// <summary>
+        /// スライダーの定義フレームを組み立てる。
+        ///   [0] opcode / [1] profile / [2] sliderId / [3] mode / [4..] UTF-8 のラベル
+        /// </summary>
+        public static byte[] SliderDef(int profile, int sliderId, byte mode, string label,
+                                       int maxLabelBytes, out bool truncated)
+        {
+            byte[] text = EncodeLabel(label, Math.Min(maxLabelBytes, MaxSliderLabelBytes), out truncated);
+            var payload = new byte[SliderDefHeaderBytes + text.Length];
+            payload[0] = OpSliderDef;
+            payload[1] = (byte)profile;
+            payload[2] = (byte)sliderId;
+            payload[3] = mode;
+            Array.Copy(text, 0, payload, SliderDefHeaderBytes, text.Length);
+            return payload;
+        }
+
+        /// <summary>スライダーの現在値。[0x15][profile][sliderId][value]</summary>
+        public static byte[] SliderValue(int profile, int sliderId, byte value) =>
+            new byte[] { OpSliderValue, (byte)profile, (byte)sliderId, value };
 
         static byte[] EncodeLabel(string label, int maxBytes, out bool truncated)
         {

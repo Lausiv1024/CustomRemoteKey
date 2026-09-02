@@ -122,7 +122,19 @@ internal static class CrkProtocol
     // Control opcode (Central -> Peripheral)
     public const byte OpButton = 0x01;
     public const byte OpProfile = 0x02;
+    /// <summary>
+    /// スライダーの絶対値 (Phone -> PC)。[0x03][profile][sliderId][value 0-255]
+    /// ツマミの位置がそのまま値。取りこぼしても次の値で自己修復する。
+    /// </summary>
     public const byte OpAnalog = 0x03;
+
+    /// <summary>
+    /// スライダーの相対値 (Phone -> PC)。[0x04][profile][sliderId][delta int8]
+    ///
+    /// **取りこぼすとズレがそのまま残る** (絶対値と違って自己修復しない)。
+    /// 1 回の delta を大きくしすぎないこと。
+    /// </summary>
+    public const byte OpAnalogDelta = 0x04;
 
     /// <summary>レイアウトの再送要求。接続直後に送る。</summary>
     public const byte OpRequestLayout = 0x05;
@@ -134,11 +146,50 @@ internal static class CrkProtocol
     public const byte OpProfileChanged = 0x13;
     public const byte OpError = 0x14;
 
+    /// <summary>
+    /// スライダーの定義 (PC -> Phone)。
+    ///   [0x16][profile][sliderId][mode][UTF-8 ラベル]
+    /// mode は 0=絶対 / 1=相対 (SliderMode と同じ値)。
+    /// 0x10〜0x12 の一括送信に混ぜて送る。
+    /// </summary>
+    public const byte OpSliderDef = 0x16;
+
+    /// <summary>
+    /// スライダーの現在値 (PC -> Phone)。[0x15][profile][sliderId][value]
+    ///
+    /// **絶対値スライダーのためにある。** 他のアプリが音量を変えたときに
+    /// ツマミが実際とずれたままになるのを防ぐ。相対値には送らない。
+    /// </summary>
+    public const byte OpSliderValue = 0x15;
+
+    /// <summary>1プロファイルに置けるスライダーの本数の上限。</summary>
+    public const int MaxSliders = 2;
+
+    /// <summary>スライダーのラベルの最大バイト数。ボタンより短くてよい。</summary>
+    public const int MaxSliderLabelBytes = 32;
+
+    /// <summary>SliderDef のヘッダ (opcode + profile + sliderId + mode)。</summary>
+    public const int SliderDefHeaderBytes = 4;
+
+    public const byte SliderModeAbsolute = 0;
+    public const byte SliderModeRelative = 1;
+
     /// <summary>Control は 4 バイト固定長。opcode, profile, buttonId, state。</summary>
     public static byte[] ButtonEvent(int profile, int buttonId, bool pressed) =>
         [OpButton, (byte)profile, (byte)buttonId, pressed ? (byte)1 : (byte)0];
 
     public static byte[] RequestLayout() => [OpRequestLayout, 0, 0, 0];
+
+    /// <summary>スライダーの絶対値。[0x03][profile][sliderId][value 0-255]</summary>
+    public static byte[] SliderAbsolute(int profile, int sliderId, byte value) =>
+        [OpAnalog, (byte)profile, (byte)sliderId, value];
+
+    /// <summary>
+    /// スライダーの相対値。[0x04][profile][sliderId][delta int8]
+    /// delta は 2 の補数でそのまま 1 バイトに載せる。
+    /// </summary>
+    public static byte[] SliderDelta(int profile, int sliderId, sbyte delta) =>
+        [OpAnalogDelta, (byte)profile, (byte)sliderId, unchecked((byte)delta)];
 
     public static byte[] ProfileChange(int profile) =>
         [OpProfile, (byte)profile, 0, 0];

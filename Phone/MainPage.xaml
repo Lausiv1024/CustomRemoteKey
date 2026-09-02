@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8" ?>
+﻿<?xml version="1.0" encoding="utf-8" ?>
 <ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
              x:Class="Phone.MainPage" Title="Controls" Disappearing="ContentPage_Disappearing" Appearing="ContentPage_Appearing">
@@ -15,6 +15,7 @@
             <RowDefinition Height="80"/>
             <RowDefinition/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
         <!-- TODO Phase 2b 用のデバッグ UI。Phase 3 で接続まわりを整理したら畳む -->
@@ -30,7 +31,11 @@
 
         </Grid>
 
-        <ScrollView Grid.Row="3" x:Name="LogScroll" HeightRequest="140" Margin="5">
+        <!-- Phase 6c: スライダー。0 本なら領域ごと消える -->
+        <VerticalStackLayout Grid.Row="3" x:Name="SliderArea" IsVisible="False"
+                             Margin="10,0,10,4" Spacing="2"/>
+
+        <ScrollView Grid.Row="4" x:Name="LogScroll" HeightRequest="140" Margin="5">
             <Label x:Name="LogLabel" FontSize="11" FontFamily="Monospace" LineBreakMode="WordWrap"/>
         </ScrollView>
     </Grid>

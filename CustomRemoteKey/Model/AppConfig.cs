@@ -1,4 +1,4 @@
-using CustomRemoteKey.Behaviours;
+﻿using CustomRemoteKey.Behaviours;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -89,7 +89,19 @@ namespace CustomRemoteKey.Model
         /// </summary>
         public List<ButtonConfig> Buttons { get; set; } = new List<ButtonConfig>();
 
-        //TODO Phase 6c: 本数可変。動作の実装は 6d。
+        /// <summary>
+        /// 画面に出すスライダーの本数 (0〜<see cref="DefaultLayout.MaxSliders"/>)。
+        ///
+        /// <see cref="Sliders"/> の要素数とは分けてある。ボタンと同じ考え方で、
+        /// **本数を減らしても定義は消さない**。増やし直せば戻ってくる。
+        /// </summary>
+        public int SliderCount { get; set; }
+
+        /// <summary>
+        /// スライダーの定義。添字が sliderId。本数を減らしても消さないので、
+        /// 常に <see cref="DefaultLayout.MaxSliders"/> 個ある
+        /// (上限が 2 本なので、ボタンのように空を捨てる必要はない)。
+        /// </summary>
         public List<SliderConfig> Sliders { get; set; } = new List<SliderConfig>();
 
         [JsonIgnore]
@@ -120,6 +132,13 @@ namespace CustomRemoteKey.Model
             Rows = Math.Clamp(Rows, DefaultLayout.MinRows, maxRows);
 
             Buttons.RemoveAll(b => b == null || b.IsEmpty);
+
+            // スライダーは上限 2 本と少ないので、常に枠を確保しておく。
+            // 本数を減らしても定義が残るのはボタンと同じ考え方。
+            SliderCount = Math.Clamp(SliderCount, 0, DefaultLayout.MaxSliders);
+            while (Sliders.Count < DefaultLayout.MaxSliders) Sliders.Add(new SliderConfig());
+            if (Sliders.Count > DefaultLayout.MaxSliders)
+                Sliders.RemoveRange(DefaultLayout.MaxSliders, Sliders.Count - DefaultLayout.MaxSliders);
         }
 
         /// <summary>
@@ -130,6 +149,12 @@ namespace CustomRemoteKey.Model
             if (buttonId < 0 || buttonId >= ButtonCount) return null;
             return FindAt(buttonId % Cols, buttonId / Cols);
         }
+
+        /// <summary>今の本数の範囲でスライダーの定義を引く。範囲外なら null。</summary>
+        public SliderConfig SliderAt(int sliderId) =>
+            sliderId >= 0 && sliderId < SliderCount && sliderId < Sliders.Count
+                ? Sliders[sliderId]
+                : null;
 
         public ButtonConfig FindAt(int col, int row) =>
             Buttons?.FirstOrDefault(b => b != null && b.Col == col && b.Row == row);
@@ -220,6 +245,9 @@ namespace CustomRemoteKey.Model
         /// <summary>LargeGrid (タブレットモード) を有効にしたときの上限。</summary>
         public const int LargeMaxCols = 10;
         public const int LargeMaxRows = 10;
+
+        /// <summary>1プロファイルに置けるスライダーの本数の上限 (Phase 6c)。</summary>
+        public const int MaxSliders = 2;
 
         /// <summary>
         /// プロトコル上の天井。buttonId が 1 バイトなので、これ以上は表現できない。
