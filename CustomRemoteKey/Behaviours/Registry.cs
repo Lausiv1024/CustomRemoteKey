@@ -27,6 +27,36 @@ namespace CustomRemoteKey.Behaviours
         }
     }
 
+    /// <summary>
+    /// スライダーに割り当てられる動作 1 種類ぶん (Phase 6e)。
+    ///
+    /// ボタン側と分けてあるのは、**呼ばれ方が違う**ため
+    /// (OnPressed/OnReleased と OnAbsolute/OnDelta)。
+    /// 今のところ設定する項目が無いので、ボタン側と違って View は持たない。
+    /// パラメータを持つ動作を足すときに <c>CreateView</c> を生やす。
+    /// </summary>
+    public sealed class SliderBehaviourEntry
+    {
+        public string Kind { get; }
+        public string DisplayName { get; }
+        public Func<SliderBehaviour> Create { get; }
+
+        /// <summary>
+        /// この動作が本来向いているスライダーの種類。
+        /// 設定 UI で食い違いを知らせるために持つ (禁止はしない)。
+        /// </summary>
+        public Model.SliderMode PreferredMode { get; }
+
+        public SliderBehaviourEntry(string kind, string displayName,
+            Func<SliderBehaviour> create, Model.SliderMode preferredMode)
+        {
+            Kind = kind;
+            DisplayName = displayName;
+            Create = create;
+            PreferredMode = preferredMode;
+        }
+    }
+
     public static class BehaviourRegistry
     {
         static readonly List<BehaviourEntry> entries = new List<BehaviourEntry>
@@ -42,8 +72,44 @@ namespace CustomRemoteKey.Behaviours
                 b => new PlaySoundBehaviourView((PlaySoundBehaviour)b)),
         };
 
+        static readonly List<SliderBehaviourEntry> sliderEntries = new List<SliderBehaviourEntry>
+        {
+            new SliderBehaviourEntry(
+                VolumeSliderBehaviour.KindName, "音量",
+                () => new VolumeSliderBehaviour(),
+                Model.SliderMode.Absolute),
+
+            new SliderBehaviourEntry(
+                ScrollSliderBehaviour.KindName, "スクロール",
+                () => new ScrollSliderBehaviour(),
+                Model.SliderMode.Relative),
+        };
+
         /// <summary>ボタンに割り当てられる Behaviour の一覧。UI の並び順もこれに従う。</summary>
         public static ReadOnlyCollection<BehaviourEntry> ButtonBehaviours { get; } = entries.AsReadOnly();
+
+        /// <summary>スライダーに割り当てられる Behaviour の一覧 (Phase 6e)。</summary>
+        public static ReadOnlyCollection<SliderBehaviourEntry> SliderBehaviours { get; } = sliderEntries.AsReadOnly();
+
+        public static SliderBehaviourEntry FindSlider(string kind)
+        {
+            if (string.IsNullOrEmpty(kind)) return null;
+            return sliderEntries.Find(e => e.Kind == kind);
+        }
+
+        /// <summary>一覧での位置。「なし」を 0 番目に置くため +1 している。</summary>
+        public static int SliderIndexOf(SliderBehaviour behaviour)
+        {
+            if (behaviour == null) return 0;
+            int index = sliderEntries.FindIndex(e => e.Kind == behaviour.Kind);
+            return index < 0 ? 0 : index + 1;
+        }
+
+        public static SliderBehaviourEntry SliderFromIndex(int index)
+        {
+            int i = index - 1;
+            return i >= 0 && i < sliderEntries.Count ? sliderEntries[i] : null;
+        }
 
         public static BehaviourEntry Find(string kind)
         {

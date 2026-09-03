@@ -239,6 +239,28 @@ namespace CustomRemoteKey.Ble
         /// 同じデバイスの接続が複数残っていたら念のため小さい方に合わせる。
         /// 該当する認証済みの接続が無ければ 0。
         /// </summary>
+        /// <summary>
+        /// 今つながっている認証済みデバイスの一覧 (Phase 6e)。
+        ///
+        /// 音量の現在値 (0x15) を返すのに使う。**送り先ごとに中身が違う**ので、
+        /// 呼び出し側はここで得た ID ごとに設定を引き直すこと。
+        /// 同じデバイスの接続が複数残っていても 1 度しか出さない。
+        /// </summary>
+        public List<Guid> AuthenticatedDeviceIds()
+        {
+            var ids = new List<Guid>();
+            lock (_sessions)
+            {
+                foreach (var session in _sessions.Values)
+                {
+                    if (!session.IsAuthenticated) continue;
+                    if (ids.Contains(session.DeviceId)) continue;
+                    ids.Add(session.DeviceId);
+                }
+            }
+            return ids;
+        }
+
         public int PduSizeFor(Guid deviceId)
         {
             int min = 0;

@@ -53,6 +53,29 @@ namespace CustomRemoteKey
             SendInput(inputs.Length, inputs, Marshal.SizeOf(inputs[0]));
         }
 
+        private const int INPUT_MOUSE = 0;
+        private const int MOUSEEVENTF_WHEEL = 0x0800;
+
+        /// <summary>ホイール 1 ノッチ分。Windows が決めている単位 (WHEEL_DELTA)。</summary>
+        public const int WheelDelta = 120;
+
+        /// <summary>
+        /// マウスホイールを回す。<paramref name="notches"/> は正で奥 (上スクロール)。
+        /// カーソルの位置はそのままで、その下にあるウィンドウが受け取る。
+        /// </summary>
+        public static void MouseWheel(int notches)
+        {
+            if (notches == 0) return;
+
+            INPUT[] inputs = new INPUT[1];
+            inputs[0] = new INPUT();
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].ui.mouse.mouseData = notches * WheelDelta;
+            inputs[0].ui.mouse.dwFlags = MOUSEEVENTF_WHEEL;
+            inputs[0].ui.mouse.dwExtraInfo = IntPtr.Zero;
+            SendInput(inputs.Length, inputs, Marshal.SizeOf(inputs[0]));
+        }
+
         public static void SendInputKeyPress(int key)
         {
             INPUT[] inputs = new INPUT[2];

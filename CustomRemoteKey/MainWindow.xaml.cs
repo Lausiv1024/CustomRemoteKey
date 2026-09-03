@@ -428,8 +428,38 @@ namespace CustomRemoteKey
                 Grid.SetColumn(mode, 1);
                 row.Children.Add(mode);
 
+                // Phase 6e: 動作の割り当て。今はパラメータを持つ動作が無いので
+                // 種類を選ぶだけでよく、ボタンのような設定 View は要らない。
+                var behaviour = new ComboBox { Margin = new Thickness(0, 2, 0, 0) };
+                behaviour.Items.Add("動作なし");
+                foreach (var entry in BehaviourRegistry.SliderBehaviours)
+                    behaviour.Items.Add(entry.DisplayName);
+                behaviour.SelectedIndex = BehaviourRegistry.SliderIndexOf(def.Behaviour);
+                behaviour.SelectionChanged += (s, e) =>
+                {
+                    if (suppressGridEvents) return;
+
+                    var entry = BehaviourRegistry.SliderFromIndex(behaviour.SelectedIndex);
+                    def.Behaviour = entry?.Create();
+
+                    // 向いていない種類に割り当てても止めはしない (スクロールを
+                    // 絶対値に、など)。ただし黙って効かないと分からないので言う。
+                    if (entry != null && entry.PreferredMode != def.Mode)
+                        Console.WriteLine(
+                            "スライダー {0} は{1}向けの動作です (今は{2}なので効きません)",
+                            entry.DisplayName,
+                            entry.PreferredMode == SliderMode.Relative ? "相対" : "絶対",
+                            def.Mode == SliderMode.Relative ? "相対" : "絶対");
+
+                    saveDebounce.Stop();
+                    SaveConfig();
+                    Console.WriteLine("スライダー {0} の動作: {1}",
+                        sliderId + 1, entry?.DisplayName ?? "なし");
+                };
+
                 SliderRows.Children.Add(new TextBlock { Text = string.Format("スライダー {0}", sliderId + 1) });
                 SliderRows.Children.Add(row);
+                SliderRows.Children.Add(behaviour);
             }
         }
 
@@ -496,13 +526,25 @@ namespace CustomRemoteKey
                 return;
             }
 
-            //TODO Phase 6e: def.Behaviour に流す (音量・スクロール)
-            if (e.IsDelta)
-                Console.WriteLine("Slider {0} {1}/{2} 相対: {3:+#;-#;0}",
-                    device.Name, e.Profile, e.SliderId, e.DeltaValue);
-            else
-                Console.WriteLine("Slider {0} {1}/{2} 絶対: {3}",
-                    device.Name, e.Profile, e.SliderId, e.Value);
+            if (def.Behaviour == null)
+            {
+                // 動作が未設定。ログだけ出す (6c までの挙動)。
+                if (e.IsDelta)
+                    Console.WriteLine("Slider {0} {1}/{2} 相対: {3:+#;-#;0} (動作なし)",
+                        device.Name, e.Profile, e.SliderId, e.DeltaValue);
+                else
+                    Console.WriteLine("Slider {0} {1}/{2} 絶対: {3} (動作なし)",
+                        device.Name, e.Profile, e.SliderId, e.Value);
+                return;
+            }
+
+            if (e.IsDelta) def.Behaviour.OnDelta(e.DeltaValue);
+            else def.Behaviour.OnAbsolute(e.Value);
+
+            // 絶対値スライダーを自分で動かしたぶんは、ポーリングが拾って
+            // 送り返さないようにする。**送り返すとスマホのツマミが
+            // 指の動きと競り合う。**
+            if (!e.IsDelta) lastVolumeSent[e.DeviceId] = e.Value;
         }
 
         private void LargeGrid_Changed(object sender, RoutedEventArgs e)
@@ -744,6 +786,12 @@ namespace CustomRemoteKey
             stuckKeyWatchdog.Tick += StuckKeyWatchdog_Tick;
             stuckKeyWatchdog.Start();
 
+            // Phase 6e: 音量は UI スレッドからだけ触る (COM のアパートメントを
+            // またがせないため)。DispatcherTimer なので Tick も UI スレッド。
+            volumePoll = new DispatcherTimer { Interval = VolumePollInterval };
+            volumePoll.Tick += VolumePoll_Tick;
+            volumePoll.Start();
+
             await ble.StartAsync(BuildInfoPayload());
         }
 
@@ -837,8 +885,48 @@ namespace CustomRemoteKey
                 }
 
                 frames.Add(CrkProtocol.LayoutEnd(p));
+
+                // Phase 6e: 音量の現在値をレイアウトの後ろに繋げる。
+                //
+                // **ポーリングの初回に任せてはいけない。** 認証の直後に tick が
+                // 来ると、スマホがまだスライダーを組んでいない時点で 0x15 が着き、
+                // 捨てられる。その後は「変化していない」ので二度と送られず、
+                // ツマミが実際の音量とずれたまま残る (実機で確認)。
+                //
+                // ここに混ぜれば LayoutEnd の後ろに並ぶので、スマホが
+                // スライダーを組み終わってから届くことが順番として保証される。
+                AppendVolumeFrames(frames, device, p);
             }
             return frames;
+        }
+
+        /// <summary>
+        /// その面の音量スライダーに、今の音量を載せたフレームを足す。
+        /// 対象が無ければ何もしない。
+        /// </summary>
+        void AppendVolumeFrames(List<byte[]> frames, DeviceConfig device, int profileIndex)
+        {
+            var profile = device.Profiles[profileIndex];
+
+            byte? value = null;
+            for (int sliderId = 0; sliderId < profile.SliderCount; sliderId++)
+            {
+                var def = profile.SliderAt(sliderId);
+                if (def?.Behaviour is not VolumeSliderBehaviour) continue;
+                if (def.Mode != SliderMode.Absolute) continue;
+
+                if (value == null)
+                {
+                    float? level = AudioEndpoint.GetMasterVolume();
+                    if (level == null) return;
+                    value = (byte)Math.Clamp((int)Math.Round(level.Value * 255f), 0, 255);
+                }
+
+                frames.Add(CrkProtocol.SliderValue(profileIndex, sliderId, value.Value));
+            }
+
+            // 送ったことにしておく。次の tick で同じ値をもう一度送らないため。
+            if (value != null) lastVolumeSent[device.Id] = value.Value;
         }
 
         /// <summary>
@@ -971,6 +1059,85 @@ namespace CustomRemoteKey
             SelectProfileInUi(e.Profile);
         }
 
+        // ------------------------------------------------------------------
+        // Phase 6e: 音量の現在値をスマホへ返す
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 音量を見に行く間隔。
+        ///
+        /// `IAudioEndpointVolumeCallback` で変更通知を受ける方が筋は良いが、
+        /// COM のコールバックを UI スレッドへ渡す仕掛けが要る。
+        /// **他のアプリが音量を変えたときにツマミを合わせる**のが目的で、
+        /// 0.5 秒遅れても困らないので、まずは素直に見に行く。
+        /// </summary>
+        static readonly TimeSpan VolumePollInterval = TimeSpan.FromMilliseconds(500);
+
+        DispatcherTimer volumePoll;
+
+        /// <summary>
+        /// デバイスごとに「最後に送った音量」。
+        ///
+        /// **デバイスごとに持つ。** 繋いだばかりの相手には送った履歴が無いので
+        /// 次の tick で必ず 1 回届き、ツマミが実際の音量に合う。
+        /// レイアウト送信に相乗りさせるより、こちらの方が繋ぎ直しに強い。
+        /// </summary>
+        readonly Dictionary<Guid, int> lastVolumeSent = new Dictionary<Guid, int>();
+
+        private void VolumePoll_Tick(object sender, EventArgs e)
+        {
+            var connected = ble.AuthenticatedDeviceIds();
+
+            // 切れた相手の履歴は捨てる。次に繋いだとき送り直すため。
+            foreach (var stale in lastVolumeSent.Keys.Where(id => !connected.Contains(id)).ToList())
+                lastVolumeSent.Remove(stale);
+
+            if (connected.Count == 0) return;
+
+            float? level = AudioEndpoint.GetMasterVolume();
+            if (level == null) return;
+
+            byte value = (byte)Math.Clamp((int)Math.Round(level.Value * 255f), 0, 255);
+
+            foreach (var id in connected)
+            {
+                // **1 ステップ以下の差では送らない。** 0.0〜1.0 を 255 段に
+                // 丸めている以上、往復するだけで 1 ずれることがあり、
+                // 送り返すとツマミが小刻みに震える。
+                int previous;
+                if (lastVolumeSent.TryGetValue(id, out previous) && Math.Abs(value - previous) <= 1)
+                    continue;
+
+                var device = FindDevice(id);
+                if (device == null) continue;
+
+                int profileIndex = device.ActiveProfile;
+                if (profileIndex < 0 || profileIndex >= device.Profiles.Count) continue;
+                var profile = device.Profiles[profileIndex];
+
+                bool sent = false;
+                for (int sliderId = 0; sliderId < profile.SliderCount; sliderId++)
+                {
+                    var def = profile.SliderAt(sliderId);
+
+                    // 現在値を返すのは絶対値スライダーだけ。相対値のツマミは
+                    // 常に中央へ戻るので、値を送る先が無い。
+                    if (def?.Behaviour is not VolumeSliderBehaviour) continue;
+                    if (def.Mode != SliderMode.Absolute) continue;
+
+                    _ = ble.NotifyStateAsync(
+                        CrkProtocol.SliderValue(profileIndex, sliderId, value), id);
+                    sent = true;
+                }
+
+                if (sent)
+                {
+                    lastVolumeSent[id] = value;
+                    Console.WriteLine("音量の現在値を送信: {0} -> {1}", value, device.Name);
+                }
+            }
+        }
+
         private void StuckKeyWatchdog_Tick(object sender, EventArgs e)
         {
             if (pressedButtons.Count == 0) return;
@@ -1027,6 +1194,7 @@ namespace CustomRemoteKey
             ConfigStore.ClearRunningMarker();
 
             stuckKeyWatchdog?.Stop();
+            volumePoll?.Stop();
             ReleaseAllPressed();
             ble.Stop();
             hook.Unhook();
