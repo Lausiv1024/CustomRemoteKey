@@ -137,8 +137,31 @@ namespace CustomRemoteKey.Ble
         /// </summary>
         public ulong SendCounter { get; set; }
 
-        /// <summary>最後に受け入れた Control のカウンタ。これ以下は破棄する。</summary>
-        public ulong LastReceivedCounter { get; set; }
+        /// <summary>
+        /// 受け取った Control のカウンタのうち一番大きいもの。リプレイ判定の窓の右端。
+        /// </summary>
+        public ulong HighestReceivedCounter { get; set; }
+
+        /// <summary>
+        /// リプレイ判定の窓。**bit 0 が <see cref="HighestReceivedCounter"/> 自身**で、
+        /// bit n は「その n 個前のカウンタ」。立っていれば「もう受け入れた」。
+        /// </summary>
+        public ulong ReceivedWindow { get; set; }
+
+        /// <summary>
+        /// 次に流すカウンタ。0 は「まだ 1 本も受け取っていない」。
+        /// 先に届いてしまったものは、この番号が揃うまで <see cref="Pending"/> で待つ。
+        /// </summary>
+        public ulong NextExpected { get; set; }
+
+        /// <summary>
+        /// 順番待ちをしている Control の平文。キーはカウンタ。昇順に並ぶことに依存している。
+        /// </summary>
+        public SortedDictionary<ulong, byte[]> Pending { get; }
+            = new SortedDictionary<ulong, byte[]>();
+
+        /// <summary>穴の期限を張ってあるか。二重に張らないための印。</summary>
+        public bool GapDeadlineArmed { get; set; }
 
         /// <summary>鍵とカウンタを触るときのロック。</summary>
         public object Gate { get; } = new object();
@@ -154,10 +177,11 @@ namespace CustomRemoteKey.Ble
         ///
         /// **これは必要だが十分ではない。** 「WriteRequested が届いた順に上がってくる」
         /// という前提は実測で否定された (2361 フレーム中 1 件、隣り合う 2 つが
-        /// 入れ替わってハンドラに入ってきた)。**鎖はこの穴を塞げない。**
-        /// 入った順を忠実に守るだけで、その順序自体が既に狂っているため。
-        /// 完全に消すならフレームの中のカウンタで並べ替えるしかない
-        /// (Goal.md「Control の入れ替わりはどこで起きるか」参照)。
+        /// 入れ替わってハンドラに入ってきた)。入った順を忠実に守るだけなので、
+        /// **その順序自体が狂っている分は鎖では直せない。**
+        /// そちらは <see cref="NextExpected"/> の並べ替えで直す。
+        ///
+        /// 鎖はそれでもなお要る。並べ替えの列を触る順と、流す順を一本にするため。
         /// </summary>
         public Task ControlChain { get; set; } = Task.CompletedTask;
 
@@ -175,7 +199,13 @@ namespace CustomRemoteKey.Ble
             // セッション鍵が変わるのでカウンタも 0 に戻してよい。
             // (鍵が同じままカウンタだけ巻き戻すのは絶対に駄目)
             SendCounter = 0;
-            LastReceivedCounter = 0;
+            HighestReceivedCounter = 0;
+            ReceivedWindow = 0;
+            NextExpected = 0;
+            Pending.Clear();
+
+            // GapDeadlineArmed は触らない。飛んでいる期限のタスクが自分で下ろす。
+            // ここで下ろすと二重に張れてしまう。
         }
     }
 
@@ -188,6 +218,25 @@ namespace CustomRemoteKey.Ble
     /// </summary>
     internal sealed class BlePeripheral
     {
+        /// <summary>
+        /// リプレイ判定の窓幅 (フレーム数)。<c>ulong</c> のビット数そのもの。
+        /// これより古いカウンタは、まだ通していなくても捨てる。
+        /// </summary>
+        const int ReplayWindowSize = 64;
+
+        /// <summary>
+        /// 並べ替えで穴が埋まるのを待つ上限。過ぎたら諦めて先へ進む。
+        /// 入れ替わりは同じ塊で届いた隣同士なので、実際の待ち時間はほぼ 0。
+        /// ここが効くのは**本当にフレームが落ちたとき**だけ。
+        /// </summary>
+        static readonly TimeSpan ReorderDeadline = TimeSpan.FromMilliseconds(40);
+
+        /// <summary>
+        /// 並べ替えで抱えておく上限。溜まりすぎたら期限を待たずに諦める。
+        /// 揺らぎを吸うための仕組みであって、溜め込むためのものではない。
+        /// </summary>
+        const int ReorderCapacity = 16;
+
         GattServiceProvider _provider;
         GattLocalCharacteristic _state;
         GattLocalCharacteristic _auth;
@@ -592,7 +641,10 @@ namespace CustomRemoteKey.Ble
                     session.NonceServer = nonceServer;
                     session.SessionKey = sessionKey;
                     session.SendCounter = 0;
-                    session.LastReceivedCounter = 0;
+                    session.HighestReceivedCounter = 0;
+                    session.ReceivedWindow = 0;
+                    session.NextExpected = 0;
+                    session.Pending.Clear();
                 }
             }
             finally
@@ -901,9 +953,10 @@ namespace CustomRemoteKey.Ble
 
             var deferral = args.GetDeferral();
 
-            // **ここは await より前でなければならない。** この時点までは
-            // WriteRequested が届いた順に上がってくるので、順番を鎖に固定できる。
+            // **ここは await より前でなければならない。** 鎖に固定できるのは
+            // 「WriteRequested が上がってきた順」で、それが分かるのはここまで。
             // 一度でも await を挟むと、その先の再開順はもう保証されない。
+            // (上がってきた順そのものが正しいとは限らない。それは並べ替えで直す)
             var ticket = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var waitTurn = EnqueueControl(gattSession, ticket.Task);
 
@@ -929,42 +982,14 @@ namespace CustomRemoteKey.Ble
                 }
 
                 // Phase 5d: ここから先は暗号化されている。
-                data = OpenControl(session, data);
+                ulong counter;
+                data = OpenControl(session, data, out counter);
                 if (data == null) return;
 
-                if (data.Length < 4)
-                {
-                    Report("Control のフォーマットが不正 (4 バイト未満)。");
-                    return;
-                }
-
-                // Phase 6d: 「誰が送ってきたか」をイベントに載せる。認証を通っている
-                // 以上ここは必ず埋まっている (HELLO で名乗った ID)。
-                var from = session.DeviceId;
-
-                switch (data[0])
-                {
-                    case CrkProtocol.OpButton:
-                        ButtonEvent?.Invoke(this, new ButtonEventArgs(from, data[1], data[2], data[3] == 1));
-                        break;
-                    case CrkProtocol.OpProfile:
-                        ProfileChangeRequested?.Invoke(this, new ProfileChangeEventArgs(from, data[1]));
-                        break;
-                    case CrkProtocol.OpAnalog:
-                        SliderEvent?.Invoke(this, SliderEventArgs.Absolute(from, data[1], data[2], data[3]));
-                        break;
-                    case CrkProtocol.OpAnalogDelta:
-                        // int8 として読む。2 の補数のまま送られてくる。
-                        SliderEvent?.Invoke(this, SliderEventArgs.Delta(from, data[1], data[2], unchecked((sbyte)data[3])));
-                        break;
-                    case CrkProtocol.OpRequestLayout:
-                        Report(string.Format("レイアウトの再送要求を受けました: {0}", from));
-                        LayoutRequested?.Invoke(this, from);
-                        break;
-                    default:
-                        Report(string.Format("未対応の opcode: 0x{0:X2}", data[0]));
-                        break;
-                }
+                // ここで直接流さない。**上がってきた順は既に狂っていることがある**ので、
+                // フレームに載っているカウンタの順に並べ直してから流す
+                // (Goal.md「Control の入れ替わりはどこで起きるか」)。
+                DeliverInOrder(session, counter, data);
             }
             catch (Exception ex)
             {
@@ -976,6 +1001,47 @@ namespace CustomRemoteKey.Ble
                 // Control が以後すべて止まる。
                 ticket.TrySetResult(true);
                 deferral.Complete();
+            }
+        }
+
+        /// <summary>
+        /// 並べ替えを通った Control を実際に流す。
+        /// **鎖の順番を持っている間にだけ呼ぶこと** (<see cref="ClientSession.ControlChain"/>)。
+        /// </summary>
+        void DispatchControl(ClientSession session, byte[] data)
+        {
+            if (data.Length < 4)
+            {
+                Report("Control のフォーマットが不正 (4 バイト未満)。");
+                return;
+            }
+
+            // Phase 6d: 「誰が送ってきたか」をイベントに載せる。認証を通っている
+            // 以上ここは必ず埋まっている (HELLO で名乗った ID)。
+            var from = session.DeviceId;
+
+            switch (data[0])
+            {
+                case CrkProtocol.OpButton:
+                    ButtonEvent?.Invoke(this, new ButtonEventArgs(from, data[1], data[2], data[3] == 1));
+                    break;
+                case CrkProtocol.OpProfile:
+                    ProfileChangeRequested?.Invoke(this, new ProfileChangeEventArgs(from, data[1]));
+                    break;
+                case CrkProtocol.OpAnalog:
+                    SliderEvent?.Invoke(this, SliderEventArgs.Absolute(from, data[1], data[2], data[3]));
+                    break;
+                case CrkProtocol.OpAnalogDelta:
+                    // int8 として読む。2 の補数のまま送られてくる。
+                    SliderEvent?.Invoke(this, SliderEventArgs.Delta(from, data[1], data[2], unchecked((sbyte)data[3])));
+                    break;
+                case CrkProtocol.OpRequestLayout:
+                    Report(string.Format("レイアウトの再送要求を受けました: {0}", from));
+                    LayoutRequested?.Invoke(this, from);
+                    break;
+                default:
+                    Report(string.Format("未対応の opcode: 0x{0:X2}", data[0]));
+                    break;
             }
         }
 
@@ -992,6 +1058,15 @@ namespace CustomRemoteKey.Ble
                     return Task.CompletedTask;
             }
 
+            return EnqueueOnChain(session, mine);
+        }
+
+        /// <summary>
+        /// <see cref="EnqueueControl"/> の中身。並べ替えの期限も同じ列に並ぶので、
+        /// ハンドラと期限が同時に列を触ることはない。
+        /// </summary>
+        static Task EnqueueOnChain(ClientSession session, Task mine)
+        {
             lock (session.ChainGate)
             {
                 var previous = session.ControlChain;
@@ -1002,11 +1077,12 @@ namespace CustomRemoteKey.Ble
 
         /// <summary>
         /// Control のフレームを開き、リプレイを弾く。駄目なら null。
+        /// 開けたときは <paramref name="counter"/> に並べ替え用の番号が入る。
         /// </summary>
-        byte[] OpenControl(ClientSession session, byte[] frame)
+        byte[] OpenControl(ClientSession session, byte[] frame, out ulong counter)
         {
             byte[] plaintext;
-            ulong counter;
+            counter = 0;
 
             lock (session.Gate)
             {
@@ -1023,19 +1099,187 @@ namespace CustomRemoteKey.Ble
                     return null;
                 }
 
-                // 同じカウンタの再送は必ず捨てる。これが無いと、盗み見た1回分の
-                // ボタン操作をそのまま流し直すだけで操作できてしまう。
-                if (counter <= session.LastReceivedCounter)
+                if (!AcceptCounter(session, counter))
                 {
                     Report(string.Format(
-                        "巻き戻った Control を破棄しました (counter={0}, 直前={1})。",
-                        counter, session.LastReceivedCounter));
+                        "リプレイの Control を破棄しました (counter={0}, 最新={1})。",
+                        counter, session.HighestReceivedCounter));
                     return null;
                 }
-                session.LastReceivedCounter = counter;
             }
 
             return plaintext;
+        }
+
+        /// <summary>
+        /// リプレイ判定。**同じカウンタは一度しか通さない**が、直前より小さいという
+        /// だけでは捨てない。窓の中にあって、まだ通していなければ受け入れる。
+        ///
+        /// 「直前より大きいこと」を条件にしていた頃は、下の層で入れ替わって届いた
+        /// フレームがリプレイ扱いで消えていた (Goal.md「Control の入れ替わりは
+        /// どこで起きるか」)。IPsec / DTLS / WireGuard と同じ形に直したもので、
+        /// **各カウンタが 1 回しか通らない点は変わらないのでリプレイ防御は弱まらない。**
+        /// 窓から出るほど古いものは、まだ通していなくても捨てる。
+        ///
+        /// <see cref="ClientSession.Gate"/> の中で呼ぶこと。
+        /// </summary>
+        static bool AcceptCounter(ClientSession session, ulong counter)
+        {
+            // 送信側は 1 から始める (++SendCounter)。0 が載ることはない。
+            if (counter == 0) return false;
+
+            if (counter > session.HighestReceivedCounter)
+            {
+                // 窓を進める。飛んだ幅だけ左へずらし、bit 0 に今回を立てる。
+                ulong ahead = counter - session.HighestReceivedCounter;
+                session.ReceivedWindow = ahead >= ReplayWindowSize
+                    ? 0UL
+                    : session.ReceivedWindow << (int)ahead;
+                session.ReceivedWindow |= 1UL;
+                session.HighestReceivedCounter = counter;
+                return true;
+            }
+
+            ulong back = session.HighestReceivedCounter - counter;
+            if (back >= ReplayWindowSize) return false;             // 古すぎる。窓の外。
+
+            ulong bit = 1UL << (int)back;
+            if ((session.ReceivedWindow & bit) != 0) return false;   // もう通した。
+
+            session.ReceivedWindow |= bit;
+            return true;
+        }
+
+        /// <summary>
+        /// カウンタの順に並べ直してから <see cref="DispatchControl"/> へ流す。
+        /// 呼ぶのは鎖の順番を持っている間だけ。
+        /// </summary>
+        void DeliverInOrder(ClientSession session, ulong counter, byte[] plaintext)
+        {
+            var ready = new List<byte[]>();
+            ulong lost = 0;
+            bool armDeadline = false;
+
+            lock (session.Gate)
+            {
+                // 最初の 1 本が基準。番号がいくつから始まっても構わない。
+                if (session.NextExpected == 0) session.NextExpected = counter;
+
+                if (counter < session.NextExpected)
+                {
+                    // 期限切れで先へ進んだ後から届いた。今さら流すと順序が壊れる。
+                    Report(string.Format(
+                        "並べ替えに間に合わなかった Control を破棄しました (counter={0}, 期待={1})。",
+                        counter, session.NextExpected));
+                    return;
+                }
+
+                session.Pending[counter] = plaintext;
+                DrainPending(session, ready);
+
+                if (session.Pending.Count >= ReorderCapacity)
+                    lost = SkipGap(session, ready);
+
+                if (session.Pending.Count > 0 && !session.GapDeadlineArmed)
+                {
+                    session.GapDeadlineArmed = true;
+                    armDeadline = true;
+                }
+            }
+
+            if (lost > 0)
+                Report(string.Format("Control が溜まりすぎたので {0} 本飛ばしました。", lost));
+
+            foreach (var frame in ready) DispatchControl(session, frame);
+
+            if (armDeadline) ArmGapDeadline(session);
+        }
+
+        /// <summary>
+        /// 期待している番号から**連続している分だけ**取り出す。穴に当たったら止まる。
+        /// <see cref="ClientSession.Gate"/> の中で呼ぶこと。
+        /// </summary>
+        static void DrainPending(ClientSession session, List<byte[]> into)
+        {
+            byte[] next;
+            while (session.Pending.TryGetValue(session.NextExpected, out next))
+            {
+                session.Pending.Remove(session.NextExpected);
+                into.Add(next);
+                session.NextExpected++;
+            }
+        }
+
+        /// <summary>
+        /// 穴を諦めて、溜まっている中で一番若い番号まで飛ばす。戻り値は飛ばした本数。
+        /// <see cref="ClientSession.Gate"/> の中で呼ぶこと。
+        /// </summary>
+        static ulong SkipGap(ClientSession session, List<byte[]> into)
+        {
+            ulong first = 0;
+            foreach (var key in session.Pending.Keys) { first = key; break; }  // 昇順
+            if (first == 0) return 0;
+
+            ulong lost = first - session.NextExpected;
+            session.NextExpected = first;
+            DrainPending(session, into);
+            return lost;
+        }
+
+        /// <summary>
+        /// 穴が埋まらないまま期限が来たら、待つのをやめて先へ進む。
+        ///
+        /// **これが無いと、フレームが 1 本落ちただけでその接続が永久に止まる。**
+        /// 直そうとしている症状 (2400 本に 1 回の取りこぼし) より遥かに重いので、
+        /// 期限は必須。
+        ///
+        /// 鎖に並んでから列を触るので、その間に穴が埋まっていれば何も飛ばさない。
+        /// </summary>
+        async void ArmGapDeadline(ClientSession session)
+        {
+            await Task.Delay(ReorderDeadline);
+
+            var ticket = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waitTurn = EnqueueOnChain(session, ticket.Task);
+
+            try
+            {
+                await waitTurn;
+
+                var ready = new List<byte[]>();
+                ulong lost = 0;
+                bool again = false;
+
+                lock (session.Gate)
+                {
+                    session.GapDeadlineArmed = false;
+
+                    // 待っている間に埋まったかもしれない。まずはそれを流す。
+                    DrainPending(session, ready);
+                    if (session.Pending.Count > 0) lost = SkipGap(session, ready);
+
+                    if (session.Pending.Count > 0)
+                    {
+                        session.GapDeadlineArmed = true;
+                        again = true;
+                    }
+                }
+
+                if (lost > 0)
+                    Report(string.Format("Control が {0} 本届かないので飛ばしました。", lost));
+
+                foreach (var frame in ready) DispatchControl(session, frame);
+
+                if (again) ArmGapDeadline(session);
+            }
+            catch (Exception ex)
+            {
+                Report("並べ替えの期限処理で例外: " + ex.Message);
+            }
+            finally
+            {
+                ticket.TrySetResult(true);
+            }
         }
 
         /// <summary>
