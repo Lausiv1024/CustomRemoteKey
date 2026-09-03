@@ -186,7 +186,16 @@ namespace CustomRemoteKey.Ble
         public const byte SliderModeAbsolute = 0;
         public const byte SliderModeRelative = 1;
 
-        public const int ProtocolVersion = 1;
+        /// <summary>
+        /// プロトコルの版。**Info の中身を変えたら必ず上げること。**
+        /// スマホは読んだ版がこれと違えば接続を中止する。黙って解釈すると
+        /// PC 名がずれて化けるだけで、原因が分からなくなる。
+        ///
+        /// 2: Info からプロファイルごとのグリッドサイズを外した。
+        ///    デバイスに依らない値だけを載せる形にしたため。
+        /// 1: 最初の版。
+        /// </summary>
+        public const int ProtocolVersion = 2;
 
         /// <summary>
         /// ラベルの最大バイト数。ボタンの見出しとして読める長さの上限であって、

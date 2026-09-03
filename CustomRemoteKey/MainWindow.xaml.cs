@@ -838,22 +838,31 @@ namespace CustomRemoteKey
         /// <summary>
         /// Info characteristic が返す値。
         ///   [0]     プロトコルバージョン
-        ///   [1]     プロファイル数
-        ///   [2..]   プロファイルごとに (cols, rows)
-        ///   [残り]  PC 名 (UTF-8)
+        ///   [1]     プロファイル数 (デバイスに依らない定数)
+        ///   [2..]   PC 名 (UTF-8)
+        ///
+        /// **デバイスごとの値をここに載せてはいけない。** Info は
+        /// <see cref="BlePeripheral.StartAsync"/> に一度渡すきりの静的な値で、
+        /// しかも**認証より前に**読まれる (スマホは接続 → MTU 交渉 → Info →
+        /// HELLO の順に進む)。読んだ相手が誰なのか PC には分かりようがない。
+        ///
+        /// 6f の検証中に、以前はここにプロファイルごとのグリッドサイズを
+        /// 載せていたのが二重に間違っていたと分かった:
+        ///   - 起動時に UI で選んでいたデバイスの値が、**繋いできた全員に**返る
+        ///   - その後デバイスを選び直しても、グリッドを変えても**更新されない**
+        /// 実際、Pixel 7a を選んだ状態で起動して SM-X510 が繋ぐと、
+        /// スマホは 4x5 と読んだが SM-X510 の面 1 は 3x2 だった。
+        ///
+        /// グリッドサイズは 6a 以降 <c>0x10</c> が運ぶ。あちらは認証済みの
+        /// 相手に、その相手自身の設定を送っているので正しい。
         /// </summary>
         private byte[] BuildInfoPayload()
         {
             var payload = new List<byte>
             {
                 CrkProtocol.ProtocolVersion,
-                (byte)currentDevice.Profiles.Count,
+                DefaultLayout.ProfileCount,
             };
-            foreach (var profile in currentDevice.Profiles)
-            {
-                payload.Add((byte)profile.Cols);
-                payload.Add((byte)profile.Rows);
-            }
             payload.AddRange(Encoding.UTF8.GetBytes(Environment.MachineName));
             return payload.ToArray();
         }

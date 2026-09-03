@@ -15,6 +15,12 @@ internal static class CrkProtocol
     /// <summary>要求する MTU。既定の 23 では State のラベル送信に足りない。</summary>
     public const int DesiredMtu = 247;
 
+    /// <summary>
+    /// 期待するプロトコルの版。**PC 側と同じ値でなければならない。**
+    /// 食い違ったまま読むと PC 名がずれて化けるだけなので、接続を中止する。
+    /// </summary>
+    public const int ProtocolVersion = 2;
+
     // Auth opcode (Central <-> Peripheral)
 
     /// <summary>

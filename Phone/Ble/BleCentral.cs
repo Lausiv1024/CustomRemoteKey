@@ -122,6 +122,12 @@ internal sealed class BleCentral
 
     public bool IsConnected => _device is { State: DeviceState.Connected } && _control is not null;
 
+    /// <summary>
+    /// 直前の接続試行が「プロトコルの版違い」で終わったか。
+    /// GATT キャッシュを捨てての張り直しは無意味なので、それを止めるために持つ。
+    /// </summary>
+    bool _protocolMismatch;
+
     /// <summary>接続時に Info から読んだ PC 名。ペアリングの登録名に使う。</summary>
     public string PcName { get; private set; }
 
@@ -189,7 +195,17 @@ internal sealed class BleCentral
         // 「サービスなし」も同じ原因)。1度目で駄目ならキャッシュを捨てて張り直す。
         for (int attempt = 1; attempt <= 2; attempt++)
         {
+            _protocolMismatch = false;
             if (await TryEstablishAsync(device, ct)) return true;
+
+            // 版が違うのは張り直しても直らない。キャッシュの話ではないので、
+            // 見当違いの案内を重ねずにここで終わる。
+            if (_protocolMismatch)
+            {
+                try { await _adapter.DisconnectDeviceAsync(device); } catch { }
+                Cleanup();
+                return false;
+            }
 
             if (attempt == 1)
             {
@@ -319,9 +335,13 @@ internal sealed class BleCentral
 
             // 実際に応答が返るか確かめる。GATT キャッシュが古いと、接続もサービス取得も
             // 成功しているように見えて読み書きだけが通らない。ここで弾く。
-            if (!await ReadInfoAsync(service, ct))
+            var info = await ReadInfoAsync(service, ct);
+            if (info != InfoResult.Ok)
             {
-                Report("PC から応答がありません (GATT キャッシュが古い可能性)。");
+                // 版の食い違いは ReadInfoAsync が既に何が悪いか言っている。
+                // ここで「キャッシュが古い」と重ねると読み手が混乱する。
+                if (info == InfoResult.Unreadable)
+                    Report("PC から応答がありません (GATT キャッシュが古い可能性)。");
                 Cleanup();
                 return false;
             }
@@ -569,15 +589,27 @@ internal sealed class BleCentral
         }
     }
 
+    /// <summary>Info の読み取り結果。**失敗の理由で後の扱いが変わる。**</summary>
+    enum InfoResult
+    {
+        Ok,
+
+        /// <summary>読めなかった。GATT キャッシュが古い見込みがあるので張り直す価値がある。</summary>
+        Unreadable,
+
+        /// <summary>読めたが版が違う。**張り直しても直らない。**</summary>
+        VersionMismatch,
+    }
+
     /// <summary>
     /// Info を読んで内容をログに出す。読めたかどうかを疎通確認としても使う。
     /// </summary>
-    async Task<bool> ReadInfoAsync(IService service, CancellationToken ct)
+    async Task<InfoResult> ReadInfoAsync(IService service, CancellationToken ct)
     {
         try
         {
             var info = await service.GetCharacteristicAsync(CrkProtocol.InfoUuid);
-            if (info is null) return false;
+            if (info is null) return InfoResult.Unreadable;
             _info = info;
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -585,25 +617,35 @@ internal sealed class BleCentral
 
             var result = await info.ReadAsync(timeout.Token);
             var data = result.data;
-            if (data is null || data.Length < 2) return false;
+            if (data is null || data.Length < 2) return InfoResult.Unreadable;
 
-            // [0]=プロトコルバージョン [1]=プロファイル数 [2..]=(cols, rows) x N [残り]=PC名
+            // [0]=プロトコルバージョン [1]=プロファイル数 [2..]=PC名 (UTF-8)
+            //
+            // **グリッドサイズはここには来ない。** 0x10 が運ぶ。
+            // PC は Info を認証より前に返すので、読んでいるのが誰なのか
+            // 知りようがなく、デバイスごとの値を載せられない。
+            int version = data[0];
+            if (version != CrkProtocol.ProtocolVersion)
+            {
+                Report($"PC のプロトコルの版が違います (PC={version} / このアプリ={CrkProtocol.ProtocolVersion})。"
+                       + "どちらかが古いので、両方を同じ版に更新してください。");
+                _protocolMismatch = true;
+                return InfoResult.VersionMismatch;
+            }
+
             int profiles = data[1];
-            int nameOffset = 2 + profiles * 2;
-            string pcName = data.Length > nameOffset
-                ? System.Text.Encoding.UTF8.GetString(data, nameOffset, data.Length - nameOffset)
+            string pcName = data.Length > 2
+                ? System.Text.Encoding.UTF8.GetString(data, 2, data.Length - 2)
                 : "(不明)";
 
             PcName = pcName;
-            Report($"Info: version={data[0]} profiles={profiles} pc={pcName}");
-            for (int i = 0; i < profiles && 2 + i * 2 + 1 < data.Length; i++)
-                Report($"  profile{i}: {data[2 + i * 2]}x{data[2 + i * 2 + 1]}");
-            return true;
+            Report($"Info: version={version} profiles={profiles} pc={pcName}");
+            return InfoResult.Ok;
         }
         catch (Exception ex)
         {
             Report($"Info の読み取りに失敗: {ex.Message}");
-            return false;
+            return InfoResult.Unreadable;
         }
     }
 

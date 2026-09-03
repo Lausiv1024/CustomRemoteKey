@@ -572,10 +572,11 @@ namespace Phone
                     }
                     if (await _ble.ConnectAsync(_pairedPc))
                     {
-                        // Phase 6f: PC の ActiveProfile は永続化されているので、
-                        // 名乗らないと**前回の面のまま**残る。そのまま繋ぐと
-                        // スライダーの現在値 (0x15) が違う面のツマミ宛に飛び、
-                        // こちらが捨てるので音量が合わないままになる。
+                        // Phase 6f: PC の ActiveProfile は保存こそされないが、
+                        // **PC アプリが動いている限りメモリに残る**。こちらが
+                        // 落ちて 1 面に戻ってから繋ぎ直しても、PC は前の面を
+                        // 覚えたままで、スライダーの現在値 (0x15) が違う面の
+                        // ツマミ宛に飛ぶ。こちらが捨てるので音量が合わなくなる。
                         // 接続した時点ではスマホが正で、PC がこちらに合わせる。
                         await _ble.SendProfileChangeAsync(ProfileMode);
                     }
