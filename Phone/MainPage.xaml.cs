@@ -464,7 +464,23 @@ namespace Phone
                     });
                     break;
 
-                    //TODO Phase 6: 0x13 (プロファイル変更通知) は 6e で対応する
+                case CrkProtocol.OpProfileChanged:
+                    // [0]=opcode [1]=profile
+                    // PC 側の都合で面を切り替えられた。**0x02 は送り返さない。**
+                    if (data.Length < 2) return;
+                    int wantProfile = data[1];
+                    MainThread.BeginInvokeOnMainThread(() =>
+                    {
+                        if (wantProfile < 0 || wantProfile >= ProfileCount) return;
+
+                        // 同じ面なら何もしない。組み直すと押下中のボタンを
+                        // 無駄に release してしまう。
+                        if (wantProfile == ProfileMode) return;
+
+                        AppendLog($"PC から面 {wantProfile + 1} に切り替えられました。");
+                        SwitchProfile(wantProfile);
+                    });
+                    break;
             }
         }
 
@@ -554,7 +570,15 @@ namespace Phone
                         AppendLog("BLE の権限が許可されませんでした。");
                         return;
                     }
-                    await _ble.ConnectAsync(_pairedPc);
+                    if (await _ble.ConnectAsync(_pairedPc))
+                    {
+                        // Phase 6f: PC の ActiveProfile は永続化されているので、
+                        // 名乗らないと**前回の面のまま**残る。そのまま繋ぐと
+                        // スライダーの現在値 (0x15) が違う面のツマミ宛に飛び、
+                        // こちらが捨てるので音量が合わないままになる。
+                        // 接続した時点ではスマホが正で、PC がこちらに合わせる。
+                        await _ble.SendProfileChangeAsync(ProfileMode);
+                    }
                 }
             }
             finally
@@ -577,15 +601,34 @@ namespace Phone
         private async void OnProfileButtonPressed(object sender, EventArgs e)
         {
             var button = sender as Button;
-            ProfileMode = Grid.GetColumn(button);
             HapticFeedback.Default.Perform(HapticFeedbackType.LongPress);
+
+            SwitchProfile(Grid.GetColumn(button));
+            await _ble.SendProfileChangeAsync(ProfileMode);
+        }
+
+        /// <summary>
+        /// 面を切り替えて画面を貼り直す。**PC への通知は含まない。**
+        /// UI スレッドで呼ぶこと。
+        ///
+        /// Phase 6f: PC 側から 0x13 で切り替えられたときも同じ処理を通すので、
+        /// 通知だけ切り離してある。**0x13 を受けて 0x02 を送り返してはいけない**
+        /// (ループになる)。
+        /// </summary>
+        void SwitchProfile(int profile)
+        {
+            ProfileMode = profile;
+
+            // 押しっぱなしのまま面が変わると release が別の面へ飛ぶ。
+            // BuildDeck はサイズが同じなら組み直さない = release もしないので、
+            // ここで畳んでおく。押した時点の面へ返すので取り違えない。
+            ReleaseHeldButtons();
 
             // 面が変わるとスライダーの意味も変わる。送りかけを止める。
             StopSliderSending();
 
             // 面ごとにグリッドサイズが違うことがあるので、ラベルだけでなく形も貼り直す。
             ApplyLayoutForCurrentProfile();
-            await _ble.SendProfileChangeAsync(ProfileMode);
         }
 
         private async void ControlButtonDown(object sender, EventArgs e)

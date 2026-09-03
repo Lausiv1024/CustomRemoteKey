@@ -644,16 +644,56 @@ namespace CustomRemoteKey
         /// <summary>
         /// PC の UI で面を選んだとき。
         ///
-        /// Phase 6d: **これは「編集する面」を変えるだけで、スマホには何も起きない。**
-        /// なので <see cref="DeviceConfig.ActiveProfile"/> は動かさない。動かすと
-        /// 「スマホが今出している面」についての PC の認識が実際とずれ、
-        /// 6e で現在値 (0x15) を返すときに違う面のスライダー宛に送ってしまう。
-        /// PC から面を切り替えさせるのは 6f (0x13) の仕事。
+        /// Phase 6d: **これは既定では「編集する面」を変えるだけで、スマホには
+        /// 何も起きない。** なので <see cref="DeviceConfig.ActiveProfile"/> は
+        /// 動かさない。動かすと「スマホが今出している面」についての PC の認識が
+        /// 実際とずれ、6e で現在値 (0x15) を返すときに違う面のスライダー宛に
+        /// 送ってしまう。
+        ///
+        /// Phase 6f: 「スマホも追従」が ON のときだけ、スマホにも同じ面へ
+        /// 移ってもらう (0x13)。このときは PC の認識も一緒に動かす。
         /// </summary>
         private void OnProfileButtonClicked(object sender, RoutedEventArgs e)
         {
             if (currentDevice == null) return;
-            SelectProfileInUi(Grid.GetColumn((Button)sender));
+
+            int profile = Grid.GetColumn((Button)sender);
+            SelectProfileInUi(profile);
+
+            if (PhoneFollowCheck.IsChecked == true) PushProfileToPhone(profile);
+        }
+
+        /// <summary>
+        /// 「スマホも追従」を切り替えたとき。
+        ///
+        /// **ON にした時点で 1 回送る。** そうしないと次に面を押すまで
+        /// PC の認識とスマホの表示が揃わないままになり、その間 0x15 が
+        /// 違う面へ飛ぶ。OFF にするときは何も送らない (今の面のままで良い)。
+        /// </summary>
+        private void PhoneFollow_Changed(object sender, RoutedEventArgs e)
+        {
+            if (PhoneFollowCheck.IsChecked == true) PushProfileToPhone(currentProfileMode);
+        }
+
+        /// <summary>
+        /// スマホに面を切り替えてもらう (0x13)。
+        ///
+        /// 送るのは**今 UI で編集しているデバイスにだけ**。6c/6d で踏んだとおり、
+        /// 繋がっている全員に流すと関係のないスマホの画面まで動く。
+        /// </summary>
+        void PushProfileToPhone(int profile)
+        {
+            if (currentDevice == null) return;
+            if (profile < 0 || profile >= currentDevice.Profiles.Count) return;
+
+            // 押しっぱなしのまま面が変わると release が別の面へ飛ぶ。
+            // スマホ側でも release するが、PC 側の台帳もここで畳んでおく。
+            ReleaseAllPressed(currentDevice.Id);
+
+            currentDevice.ActiveProfile = profile;
+
+            _ = ble.NotifyStateAsync(CrkProtocol.ProfileChanged(profile), currentDevice.Id);
+            Console.WriteLine("スマホに面の切り替えを通知: {0} -> {1}", currentDevice.Name, profile + 1);
         }
 
         /// <summary>UI の表示を指定の面に切り替える。入力の解決には影響しない。</summary>

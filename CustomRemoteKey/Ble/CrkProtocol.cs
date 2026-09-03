@@ -229,6 +229,16 @@ namespace CustomRemoteKey.Ble
         public static byte[] LayoutBegin(int profile, int cols, int rows, int sliderCount) =>
             new byte[] { OpLayoutBegin, (byte)profile, (byte)cols, (byte)rows, (byte)sliderCount };
 
+        /// <summary>
+        /// 面の切り替え通知 (PC -> スマホ)。[0x13][profile]
+        ///
+        /// **スマホはこれを受けても 0x02 を送り返さない。** 送り返すとループになる。
+        /// 送る側は <see cref="Model.DeviceConfig.ActiveProfile"/> も一緒に動かすこと。
+        /// これがずれると 0x15 が違う面のスライダー宛に飛ぶ。
+        /// </summary>
+        public static byte[] ProfileChanged(int profile) =>
+            new byte[] { OpProfileChanged, (byte)profile };
+
         /// <summary>レイアウト送信の終了。スマホ側はここで画面に反映する。</summary>
         public static byte[] LayoutEnd(int profile) =>
             new byte[] { OpLayoutEnd, (byte)profile };
