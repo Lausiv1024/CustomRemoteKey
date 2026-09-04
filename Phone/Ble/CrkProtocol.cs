@@ -41,7 +41,7 @@ internal static class CrkProtocol
     /// 期待するプロトコルの版。**PC 側と同じ値でなければならない。**
     /// 食い違ったまま読むと PC 名がずれて化けるだけなので、接続を中止する。
     /// </summary>
-    public const int ProtocolVersion = 2;
+    public const int ProtocolVersion = 3;
 
     // Auth opcode (Central <-> Peripheral)
 
@@ -173,6 +173,19 @@ internal static class CrkProtocol
     public const byte OpLayoutEnd = 0x12;
     public const byte OpProfileChanged = 0x13;
     public const byte OpError = 0x14;
+
+    /// <summary>
+    /// 生存通知 (PC -> スマホ)。[0x17] の 1 バイト。3 秒ごとに届く。
+    ///
+    /// **PC アプリが生きていることを確かめる唯一の手段。**
+    /// Windows はアプリのプロセスが消えても GATT の登録を保持し、
+    /// Info の読み取りに**正しい値で応答し続ける** (実測)。
+    /// 読み取りでは生きた相手と死んだ登録を区別できない。
+    ///
+    /// これが効くのは State がセッション鍵で封をされているから。
+    /// Windows は鍵を持たないので偽造できず、カウンタも進められない。
+    /// </summary>
+    public const byte OpAlive = 0x17;
 
     /// <summary>
     /// スライダーの定義 (PC -> Phone)。

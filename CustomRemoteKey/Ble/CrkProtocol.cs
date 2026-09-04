@@ -159,6 +159,21 @@ namespace CustomRemoteKey.Ble
         public const byte OpError = 0x14;
 
         /// <summary>
+        /// 生存通知 (PC -> スマホ)。[0x17] の 1 バイト。
+        ///
+        /// **PC アプリが生きていることを示せる唯一の手段。**
+        /// Windows はアプリのプロセスが消えても GATT の登録を保持し、
+        /// Info の読み取りに**正しい値で応答し続ける** (実測)。
+        /// 読み取りでは生きた相手と死んだ登録を区別できない。
+        ///
+        /// これが効くのは State がセッション鍵で封をされているから。
+        /// Windows は鍵を持たないので偽造できず、カウンタも進められない。
+        /// </summary>
+        public const byte OpAlive = 0x17;
+
+        public static byte[] Alive() => new byte[] { OpAlive };
+
+        /// <summary>
         /// スライダーの定義 (PC -> Phone)。
         ///   [0x16][profile][sliderId][mode][UTF-8 ラベル]
         /// mode は 0=絶対 / 1=相対 (SliderMode と同じ値)。
@@ -191,11 +206,13 @@ namespace CustomRemoteKey.Ble
         /// スマホは読んだ版がこれと違えば接続を中止する。黙って解釈すると
         /// PC 名がずれて化けるだけで、原因が分からなくなる。
         ///
+        /// 3: State に生存通知 (0x17) を足した。これが来ないとスマホは
+        ///    12 秒で切るので、送らない PC に繋がせてはいけない。
         /// 2: Info からプロファイルごとのグリッドサイズを外した。
         ///    デバイスに依らない値だけを載せる形にしたため。
         /// 1: 最初の版。
         /// </summary>
-        public const int ProtocolVersion = 2;
+        public const int ProtocolVersion = 3;
 
         /// <summary>
         /// ラベルの最大バイト数。ボタンの見出しとして読める長さの上限であって、

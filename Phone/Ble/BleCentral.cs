@@ -42,32 +42,44 @@ internal sealed class BleCentral
     static readonly TimeSpan KeepaliveInterval = TimeSpan.FromMilliseconds(500);
 
     /// <summary>
-    /// 生存確認の間隔。
+    /// 生存確認を見に行く間隔。**電波は出さない。**
+    /// 最後に State が届いてからの時間を測るだけ。
     ///
     /// PC 側のプロセスが落ちても、Windows は OS レベルの LE リンクを維持することがあり、
     /// Plugin.BLE の切断イベントが発火しない。さらに Control は WriteWithoutResponse
     /// (ACK 無し) なので送信失敗も表に出ず、繋がっているつもりのまま何も効かない
-    /// 状態になる。応答を伴う GATT 読み取りを定期的に投げて検知する。
+    /// 状態になる。
+    ///
+    /// 以前はここで Info を読んで確かめていたが、**Windows がアプリの死後も
+    /// 正しい値で応答し続ける**ので意味が無かった (実測)。
+    /// 今は PC から届く生存通知 (0x17) の途絶で判定する。
     /// </summary>
     static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// 何回続けて応答が無かったら切断するか。
+    /// State が何も届かなくなってから、死んだとみなすまで。
     ///
-    /// **1 回で切ってはいけない。** グリッドを組み直す間 UI スレッドが塞がると
-    /// 読み取りが 3 秒に間に合わず、生きている接続を自分で落としてしまう。
-    /// (実機で発生: 10×10 = 100 ボタンの構築中に切断した)
-    /// 3 回なら、本当に死んでいる場合でも 15 秒以内には気づける。
+    /// PC は 3 秒ごとに生存通知 (0x17) を送るので、**4 回ぶん**の余裕がある。
+    /// 短くしすぎないこと。グリッドの組み直しで UI スレッドが塞がる間も
+    /// 受信は続くが、余裕は残しておく。
     /// </summary>
-    const int HeartbeatFailuresBeforeDisconnect = 3;
+    static readonly TimeSpan StateSilenceLimit = TimeSpan.FromSeconds(12);
 
     readonly HashSet<(int Profile, int ButtonId)> _held = new();
     readonly SemaphoreSlim _writeLock = new(1, 1);
     System.Threading.Timer _keepalive;
     System.Threading.Timer _heartbeat;
 
-    /// <summary>連続で応答が無かった回数。成功したら 0 に戻す。</summary>
-    int _heartbeatFailures;
+    /// <summary>
+    /// 最後に**復号できた** State を受け取った時刻 (UTC)。
+    /// 復号できたということは、PC アプリが生きていてセッション鍵を持っている
+    /// ということ。Windows には偽造できない。
+    /// </summary>
+    DateTime _lastStateAt;
+    /// <summary>
+    /// Info の characteristic。接続時に 1 回読むだけで、定期的には読まない
+    /// (読んでも PC アプリの生死は分からないため)。
+    /// </summary>
     ICharacteristic _info;
     ICharacteristic _auth;
 
@@ -401,7 +413,9 @@ internal sealed class BleCentral
 
             _keepalive = new System.Threading.Timer(
                 OnKeepaliveTick, null, KeepaliveInterval, KeepaliveInterval);
-            _heartbeatFailures = 0;
+            // 繋いだ直後は「今まで生きていた」ことにする。最初の生存通知が
+            // 来る前に時間切れで切ってしまわないため。
+            _lastStateAt = DateTime.UtcNow;
             _heartbeat = new System.Threading.Timer(
                 OnHeartbeatTick, null, HeartbeatInterval, HeartbeatInterval);
 
@@ -679,33 +693,24 @@ internal sealed class BleCentral
     /// 応答を伴う読み取りで PC がまだ生きているか確かめる。
     /// 失敗したら接続を破棄して UI を未接続に戻す。
     /// </summary>
+    /// <summary>
+    /// PC アプリが生きているかを見る。
+    ///
+    /// **読みに行ってはいけない。** 以前は Info を読んで確かめていたが、
+    /// Windows はアプリのプロセスが消えたあとも**正しい値で応答し続ける**ため、
+    /// 読み取りが成功しても何も分からない (実測で 2 分半気づけなかった)。
+    /// 代わりに「PC から届いたか」を見る。State はセッション鍵で封をされていて
+    /// Windows には作れないので、届いた事実そのものが生存の証明になる。
+    /// </summary>
     async void OnHeartbeatTick(object state)
     {
-        var info = _info;
-        if (info is null || _device is null) return;
+        if (_device is null || _sessionKey is null) return;
 
-        try
-        {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            var result = await info.ReadAsync(timeout.Token);
-            if (result.data is null)
-                throw new InvalidOperationException("応答が空です");
+        var silence = DateTime.UtcNow - _lastStateAt;
+        if (silence < StateSilenceLimit) return;
 
-            _heartbeatFailures = 0;
-        }
-        catch (Exception ex)
-        {
-            int failures = ++_heartbeatFailures;
-            if (failures < HeartbeatFailuresBeforeDisconnect)
-            {
-                // UI の組み直しなどで一時的に間に合わなかっただけかもしれない。
-                Report($"PC からの応答がありません ({ex.Message})。{failures}/{HeartbeatFailuresBeforeDisconnect} 回目。");
-                return;
-            }
-
-            Report($"PC からの応答が {failures} 回続けてありません ({ex.Message})。切断します。");
-            await DisconnectAsync();
-        }
+        Report($"PC から {silence.TotalSeconds:F0} 秒間なにも届いていません。切断します。");
+        await DisconnectAsync();
     }
 
     /// <summary>Info の読み取り結果。**失敗の理由で後の扱いが変わる。**</summary>
@@ -1038,6 +1043,13 @@ internal sealed class BleCentral
             _lastReceivedCounter = counter;
         }
 
+        // **ここが生存確認そのもの。** 復号できた = PC アプリが生きていて
+        // セッション鍵を持っている。生存通知に限らず、どのフレームでもよい。
+        _lastStateAt = DateTime.UtcNow;
+
+        // 生存通知は 3 秒ごとに来る。ログに出すと他が流れて読めなくなる。
+        if (data.Length == 1 && data[0] == CrkProtocol.OpAlive) return;
+
         Report($"State 受信: {Convert.ToHexString(data)}");
         StateReceived?.Invoke(data);
     }
@@ -1212,6 +1224,14 @@ internal sealed class BleCentral
         finally
         {
             Cleanup();
+
+            // **ここで自分から知らせる。** アダプタの切断イベントは
+            // 上がらないことがある (生存通知の途絶で切ったときに実測。
+            // DisconnectDeviceAsync が GattStatus: 1 で投げて、
+            // DeviceDisconnected は一度も発火しなかった)。
+            // それに頼ると自動再接続が始まらない。
+            // 二重に上がっても、受け取る側が輪の二重起動を弾くので害は無い。
+            Disconnected?.Invoke();
         }
     }
 

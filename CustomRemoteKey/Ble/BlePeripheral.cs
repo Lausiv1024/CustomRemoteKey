@@ -225,6 +225,12 @@ namespace CustomRemoteKey.Ble
         const int ReplayWindowSize = 64;
 
         /// <summary>
+        /// 生存通知 (0x17) を送る間隔。スマホは 12 秒来なければ切るので、
+        /// **その 1/3 以下に保つこと。** 1 回落ちても切られない余裕を残す。
+        /// </summary>
+        static readonly TimeSpan AliveInterval = TimeSpan.FromSeconds(3);
+
+        /// <summary>
         /// 並べ替えで穴が埋まるのを待つ上限。過ぎたら諦めて先へ進む。
         /// 入れ替わりは同じ塊で届いた隣同士なので、実際の待ち時間はほぼ 0。
         /// ここが効くのは**本当にフレームが落ちたとき**だけ。
@@ -411,8 +417,48 @@ namespace CustomRemoteKey.Ble
             }
 
             IsRunning = true;
+
+            // 生存通知。認証済みの相手にだけ流れる。
+            _aliveTimer = new System.Threading.Timer(
+                OnAliveTick, null, AliveInterval, AliveInterval);
+
             Report("BLE サーバを開始しました。");
             return true;
+        }
+
+        System.Threading.Timer _aliveTimer;
+
+        /// <summary>
+        /// 認証済みのセッションに生存通知を送る。
+        ///
+        /// **読み取りではなく通知でなければならない。** Windows はアプリが
+        /// 落ちても Info の読み取りに正しい値で応答し続けるので、
+        /// スマホ側から「読んで確かめる」方法では死を検知できない
+        /// (Goal.md「PC アプリの死をどう検知するか」)。
+        /// </summary>
+        async void OnAliveTick(object state)
+        {
+            try
+            {
+                if (!IsRunning) return;
+
+                var targets = new HashSet<Guid>();
+                lock (_sessions)
+                {
+                    foreach (var session in _sessions.Values)
+                        if (session.IsAuthenticated && session.DeviceId != Guid.Empty)
+                            targets.Add(session.DeviceId);
+                }
+
+                foreach (var target in targets)
+                    await NotifyStateAsync(CrkProtocol.Alive(), target);
+            }
+            catch (Exception ex)
+            {
+                // ここで落ちるとタイマーごと死ぬ。生存通知が止まると
+                // スマホは 12 秒で切ってしまうので、握り潰してでも続ける。
+                Report("生存通知で例外: " + ex.Message);
+            }
         }
 
         async Task CreateCharacteristicsAsync(byte[] infoPayload)
@@ -1335,6 +1381,10 @@ namespace CustomRemoteKey.Ble
         public void Stop()
         {
             if (!IsRunning) return;
+
+            _aliveTimer?.Dispose();
+            _aliveTimer = null;
+
             try
             {
                 _provider.StopAdvertising();
