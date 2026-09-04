@@ -100,6 +100,13 @@ namespace CustomRemoteKey.Scripting
                 "CustomRemoteKey.Scripting");
 
         /// <summary>
+        /// コンパイルまで行き着かなかったとき (ファイルが読めないなど) の結果。
+        /// 押下時の扱いをコンパイルエラーと揃えるために、同じ形で返す。
+        /// </summary>
+        public static CompiledScript Failed(string message) =>
+            new CompiledScript { Errors = message };
+
+        /// <summary>
         /// コンパイルする。**重いので呼ぶ側がスレッドプールへ逃がすこと。**
         /// </summary>
         public static CompiledScript Compile(string source)

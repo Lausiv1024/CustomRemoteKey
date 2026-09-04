@@ -1,7 +1,9 @@
+using CustomRemoteKey.Model;
 using CustomRemoteKey.Native;
 using CustomRemoteKey.Scripting;
 using Microsoft.CodeAnalysis.Scripting;
 using System;
+using System.IO;
 using System.Text;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -12,7 +14,7 @@ namespace CustomRemoteKey.Behaviours
     /// <summary>
     /// C# スクリプトを走らせる (Phase 8)。
     ///
-    /// **持っているのはソースと制限時間だけ。** コンパイルと実行そのものは
+    /// **持っているのはソースの在り処と制限時間だけ。** コンパイルと実行そのものは
     /// <see cref="ScriptHost"/> にある。ここが引き受けるのは
     /// 「いつコンパイルするか」「重ねて走らせないこと」「打ち切ること」の 3 つ。
     ///
@@ -32,14 +34,12 @@ namespace CustomRemoteKey.Behaviours
         public override string Kind => KindName;
 
         string source = "";
+        string scriptPath;
 
         /// <summary>
-        /// スクリプト本文。
-        ///
-        /// **設定ファイルに直接持つ。** 外部の .csx を参照する形にすると
-        /// 好きなエディタで書ける代わりに、設定を別の PC へ持っていったときに
-        /// 中身が付いてこない。まずは設定ごと持ち運べる方を採る
-        /// (後から参照方式を足すのは、プロパティを 1 つ増やすだけで済む)。
+        /// 設定ファイルの中に持つスクリプト本文。
+        /// <see cref="ScriptPath"/> が入っているときは**そちらが優先**され、これは使わない
+        /// (書き出す前の中身として残しておく。ファイル指定を消せば戻ってくる)。
         /// </summary>
         public string Source
         {
@@ -48,11 +48,63 @@ namespace CustomRemoteKey.Behaviours
             {
                 if (source == value) return;
                 source = value ?? "";
-
-                // 書き換わったらキャッシュは捨てる。次に要るときに組み直す。
-                lock (gate) { compiled = null; compiling = null; }
+                Invalidate();
             }
         }
+
+        /// <summary>
+        /// 外部ファイル (.csx) を読む場合のパス (Phase 8b)。空なら <see cref="Source"/> を使う。
+        ///
+        /// **相対パスは設定ファイルと同じ場所からたどる。** 設定を別の PC へ
+        /// 持っていくときに、スクリプトを一緒に置けば付いてくる。
+        ///
+        /// 指定するとファイルを見張り、**保存されたら勝手に組み直す**。
+        /// エディタで直して保存 → そのまま押せば新しい方が走る。
+        /// </summary>
+        public string ScriptPath
+        {
+            get => scriptPath;
+            set
+            {
+                string trimmed = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+                if (scriptPath == trimmed) return;
+                scriptPath = trimmed;
+
+                Invalidate();
+                ResetWatcher();
+            }
+        }
+
+        /// <summary>
+        /// 実際に読むファイル。<see cref="ScriptPath"/> が空なら null。
+        /// </summary>
+        [JsonIgnore]
+        public string ResolvedPath
+        {
+            get
+            {
+                string path = scriptPath;
+                if (string.IsNullOrEmpty(path)) return null;
+
+                try
+                {
+                    return Path.IsPathRooted(path)
+                        ? path
+                        : Path.Combine(ConfigStore.DirectoryPath, path);
+                }
+                catch (ArgumentException)
+                {
+                    // パスとして成立しない文字が入っている。読むときにエラーを出す。
+                    return path;
+                }
+            }
+        }
+
+        /// <summary>
+        /// ファイルを読み直して組み直したとき。設定 UI の表示を合わせるために使う。
+        /// (イベントはシリアライズの対象外なので <c>[JsonIgnore]</c> は要らない。)
+        /// </summary>
+        public event Action Reloaded;
 
         /// <summary>
         /// 打ち切りまでの時間 (ミリ秒)。
@@ -72,6 +124,20 @@ namespace CustomRemoteKey.Behaviours
         CompiledScript compiled;
         Task<CompiledScript> compiling;
 
+        // 「組んでいる間に書き換わったか」を見るための版数。
+        // ソースの文字列を比べる形にすると、外部ファイルのときに比べる相手がない。
+        int revision;
+
+        void Invalidate()
+        {
+            lock (gate)
+            {
+                revision++;
+                compiled = null;
+                compiling = null;
+            }
+        }
+
         /// <summary>
         /// コンパイル済みのものを返す。まだなら組む。
         /// **同時に呼ばれても 1 回しか組まない。**
@@ -83,14 +149,20 @@ namespace CustomRemoteKey.Behaviours
                 if (compiled != null) return Task.FromResult(compiled);
                 if (compiling != null) return compiling;
 
-                string snapshot = source;
+                int snapshot = revision;
                 compiling = Task.Run(() =>
                 {
-                    var result = ScriptHost.Compile(snapshot);
+                    string error;
+                    string text = ReadSource(out error);
+
+                    var result = error != null
+                        ? ScriptHost.Failed(error)
+                        : ScriptHost.Compile(text);
+
                     lock (gate)
                     {
                         // 組んでいる間に書き換わっていたら、この結果は採らない。
-                        if (source == snapshot) compiled = result;
+                        if (revision == snapshot) compiled = result;
                         compiling = null;
                     }
                     return result;
@@ -102,8 +174,140 @@ namespace CustomRemoteKey.Behaviours
         /// <summary>設定画面から構文を確かめるとき。組み直しを強制する。</summary>
         public Task<CompiledScript> RecompileAsync()
         {
-            lock (gate) { compiled = null; compiling = null; }
+            Invalidate();
             return EnsureCompiledAsync();
+        }
+
+        /// <summary>
+        /// 今のソースを読む。読めなければ <paramref name="error"/> に理由を入れて null を返す。
+        /// **設定 UI からも呼ぶ** (外部ファイルの中身を見せるため)。
+        /// </summary>
+        public string ReadSource(out string error)
+        {
+            error = null;
+
+            string path = ResolvedPath;
+            if (path == null) return source;
+
+            // エディタは「一時ファイルに書いて置き換える」ことが多く、
+            // 保存直後は掴めなかったり空だったりする。少し待って数回試す。
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return File.ReadAllText(path);
+                }
+                catch (FileNotFoundException)
+                {
+                    error = "スクリプトのファイルがありません: " + path;
+                    return null;
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    error = "スクリプトのフォルダがありません: " + path;
+                    return null;
+                }
+                catch (IOException) when (attempt < 4)
+                {
+                    Thread.Sleep(100);
+                }
+                catch (Exception ex)
+                {
+                    error = string.Format("スクリプトのファイルを読めません: {0} ({1})", path, ex.Message);
+                    return null;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 外部ファイルの見張り (Phase 8b)
+        // ------------------------------------------------------------------
+
+        FileSystemWatcher watcher;
+        Timer reloadDebounce;
+
+        /// <summary>
+        /// 保存の通知はまとめて何度も来る (書き込み・サイズ・置き換え)。
+        /// 1 回の保存で何度も組み直さないよう、少し待ってからにする。
+        /// </summary>
+        static readonly TimeSpan ReloadDelay = TimeSpan.FromMilliseconds(300);
+
+        void ResetWatcher()
+        {
+            lock (gate)
+            {
+                watcher?.Dispose();
+                watcher = null;
+
+                string path = ResolvedPath;
+                if (path == null) return;
+
+                try
+                {
+                    string folder = Path.GetDirectoryName(path);
+                    if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
+                    {
+                        // 後からフォルダを作られても気づけない。黙って諦めるより言う。
+                        Console.WriteLine("スクリプトのフォルダが無いので見張れません: {0}", folder);
+                        return;
+                    }
+
+                    // **ファイルではなくフォルダを見張る。** エディタが
+                    // 一時ファイルを作って差し替える保存の仕方だと、
+                    // ファイル自体を見ている watcher は付いていけない。
+                    watcher = new FileSystemWatcher(folder, Path.GetFileName(path))
+                    {
+                        NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+                    };
+                    watcher.Changed += OnFileTouched;
+                    watcher.Created += OnFileTouched;
+                    watcher.Renamed += OnFileTouched;
+
+                    // **消されたときも拾う。** これが無いと、消えた後も
+                    // 最後にコンパイルしたものが残り続け、押すと古いエラーが出る
+                    // (実機で踏んだ)。保存が「消して作り直す」形のエディタもある。
+                    watcher.Deleted += OnFileTouched;
+                    watcher.EnableRaisingEvents = true;
+                }
+                catch (Exception ex)
+                {
+                    // 見張れなくても致命ではない。押したときに読み直す道は残っている。
+                    Console.WriteLine("スクリプトのファイルを見張れません: {0} ({1})", path, ex.Message);
+                    watcher = null;
+                }
+            }
+        }
+
+        void OnFileTouched(object sender, FileSystemEventArgs e)
+        {
+            lock (gate)
+            {
+                if (reloadDebounce == null)
+                    reloadDebounce = new Timer(OnReloadTick, null, ReloadDelay, Timeout.InfiniteTimeSpan);
+                else
+                    reloadDebounce.Change(ReloadDelay, Timeout.InfiniteTimeSpan);
+            }
+        }
+
+        async void OnReloadTick(object state)
+        {
+            try
+            {
+                Invalidate();
+                Console.WriteLine("スクリプトのファイルが変わりました: {0}", ResolvedPath);
+
+                // **ここで組み直しておく。** 押されてからでは間に合わない。
+                var result = await EnsureCompiledAsync().ConfigureAwait(false);
+                Console.WriteLine(result.Ok
+                    ? "組み直しました。"
+                    : "組み直しに失敗しました:" + Environment.NewLine + result.Errors);
+
+                Reloaded?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("スクリプトの読み直しで例外: {0}", ex.Message);
+            }
         }
 
         // ------------------------------------------------------------------
@@ -270,6 +474,16 @@ namespace CustomRemoteKey.Behaviours
             return string.Format("スクリプトで例外: {0}: {1}", ex?.GetType().Name, ex?.Message);
         }
 
-        public void Dispose() => playback.Dispose();
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                watcher?.Dispose();
+                watcher = null;
+                reloadDebounce?.Dispose();
+                reloadDebounce = null;
+            }
+            playback.Dispose();
+        }
     }
 }
