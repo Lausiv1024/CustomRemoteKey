@@ -80,6 +80,11 @@ namespace CustomRemoteKey.Behaviours
                 TypeTextBehaviour.KindName, "定型文の入力",
                 () => new TypeTextBehaviour(),
                 b => new TypeTextBehaviourView((TypeTextBehaviour)b)),
+
+            new BehaviourEntry(
+                ScriptBehaviour.KindName, "スクリプト (C#)",
+                () => new ScriptBehaviour(),
+                b => new ScriptBehaviourView((ScriptBehaviour)b)),
         };
 
         static readonly List<SliderBehaviourEntry> sliderEntries = new List<SliderBehaviourEntry>

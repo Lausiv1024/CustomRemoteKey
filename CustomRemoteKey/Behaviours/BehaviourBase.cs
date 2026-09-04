@@ -25,11 +25,23 @@ namespace CustomRemoteKey.Behaviours
     [JsonDerivedType(typeof(PlaySoundBehaviour), PlaySoundBehaviour.KindName)]
     [JsonDerivedType(typeof(LaunchBehaviour), LaunchBehaviour.KindName)]
     [JsonDerivedType(typeof(TypeTextBehaviour), TypeTextBehaviour.KindName)]
+    [JsonDerivedType(typeof(ScriptBehaviour), ScriptBehaviour.KindName)]
     public abstract class ButtonBehaviour : BehaviourBase
     {
         public abstract void OnPressed();
 
         public abstract void OnReleased();
+
+        /// <summary>
+        /// 誰のどのボタンかを添えて呼ぶ版 (Phase 8)。
+        ///
+        /// **既定は文脈を捨てて元の版に流す。** ホットキーも音声再生も
+        /// 押した相手を知る必要がないので、既存の Behaviour は書き換えずに済む。
+        /// スクリプトだけがこれを受け取り、<c>crk.Profile()</c> の宛先に使う。
+        /// </summary>
+        public virtual void OnPressed(ButtonContext context) => OnPressed();
+
+        public virtual void OnReleased(ButtonContext context) => OnReleased();
     }
 
     /// <summary>

@@ -3,6 +3,7 @@ using CustomRemoteKey.Behaviours.Views;
 using CustomRemoteKey.Ble;
 using CustomRemoteKey.Model;
 using CustomRemoteKey.Native;
+using CustomRemoteKey.Scripting;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -17,7 +18,7 @@ namespace CustomRemoteKey
     /// <summary>
     /// MainWindow.xaml の相互作用ロジック
     /// </summary>
-    public partial class MainWindow : Window
+    public partial class MainWindow : Window, IScriptHost
     {
         public static MainWindow Instance { get; private set; }
 
@@ -85,6 +86,12 @@ namespace CustomRemoteKey
 
             config = ConfigStore.Load();
             currentDevice = config.Devices[0];
+
+            // スクリプトから面の切り替えや音量に届く経路 (Phase 8)。
+            // 設定を読んだ直後に繋いでおかないと、先にボタンが押されたときに
+            // crk.Profile() が黙って何もしないことになる。
+            ScriptHost.Host = this;
+            PrecompileScripts();
 
             BuildProfileButtons();
             BuildBehaviourModeList();
@@ -1073,7 +1080,10 @@ namespace CustomRemoteKey
                     return;
                 }
                 pressedButtons[key] = (DateTime.UtcNow, target.Behaviour);
-                target.Behaviour.OnPressed();
+
+                // 誰のどのボタンかを添える。スクリプトの crk.Profile() が
+                // **押した相手**へ送るために要る (Phase 8)。
+                target.Behaviour.OnPressed(new ButtonContext(e.DeviceId, profile, buttonId));
             }
             else
             {
@@ -1082,7 +1092,7 @@ namespace CustomRemoteKey
                 if (pressedButtons.TryGetValue(key, out var entry))
                 {
                     pressedButtons.Remove(key);
-                    entry.Behaviour.OnReleased();
+                    entry.Behaviour.OnReleased(new ButtonContext(e.DeviceId, profile, buttonId));
                 }
             }
         }
@@ -1215,7 +1225,7 @@ namespace CustomRemoteKey
                 Console.WriteLine("Watchdog: {0} {1}/{2} の release が届かないため強制解除",
                     FindDevice(entry.Key.Device)?.Name ?? "?", entry.Key.Profile, entry.Key.ButtonId);
                 pressedButtons.Remove(entry.Key);
-                entry.Value.Behaviour.OnReleased();
+                entry.Value.Behaviour.OnReleased(ContextOf(entry.Key));
             }
         }
 
@@ -1233,9 +1243,94 @@ namespace CustomRemoteKey
             {
                 if (onlyDevice.HasValue && entry.Key.Device != onlyDevice.Value) continue;
                 pressedButtons.Remove(entry.Key);
-                entry.Value.Behaviour.OnReleased();
+                entry.Value.Behaviour.OnReleased(ContextOf(entry.Key));
             }
         }
+
+        static ButtonContext ContextOf((Guid Device, int Profile, int ButtonId) key) =>
+            new ButtonContext(key.Device, key.Profile, key.ButtonId);
+
+        // ------------------------------------------------------------------
+        // スクリプト (Phase 8)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 設定の中のスクリプトを先にコンパイルしておく。
+        ///
+        /// **押した瞬間にコンパイルさせないため。** Roslyn の初回は
+        /// 数百ms〜数秒かかるので、そこを押下の待ち時間にすると
+        /// マクロパッドとして使いものにならない。
+        ///
+        /// 1 つも無ければ何もしない。**スクリプトを使わない人に
+        /// Roslyn の初期化を払わせない。**
+        /// </summary>
+        void PrecompileScripts()
+        {
+            var scripts = config.Devices
+                .SelectMany(device => device.Profiles)
+                .SelectMany(profile => profile.Buttons)
+                .Select(button => button.Behaviour as ScriptBehaviour)
+                .Where(script => script != null)
+                .ToList();
+
+            if (scripts.Count == 0) return;
+
+            Console.WriteLine("スクリプト {0} 個を先にコンパイルします", scripts.Count);
+            System.Threading.Tasks.Task.Run(async () =>
+            {
+                ScriptHost.Warmup();
+                foreach (var script in scripts)
+                {
+                    var compiled = await script.EnsureCompiledAsync();
+                    if (!compiled.Ok)
+                        Console.WriteLine("スクリプトのコンパイルに失敗しました:{0}{1}",
+                            Environment.NewLine, compiled.Errors);
+                }
+                Console.WriteLine("スクリプトのコンパイルが終わりました");
+            });
+        }
+
+        /// <summary>
+        /// 今 UI で編集しているボタン。設定画面の「試しに実行」に渡す。
+        /// **実際の押下では使わない。** 押されたときの宛先は
+        /// 押してきたデバイスであって、UI で選んでいるデバイスではない
+        /// (6c/6d で 2 回踏んだ間違い)。
+        /// </summary>
+        internal ButtonContext EditingContext()
+        {
+            if (currentDevice == null || NotSelected) return null;
+            return new ButtonContext(currentDevice.Id, currentProfileMode, selectedButtonId);
+        }
+
+        /// <summary>
+        /// スクリプトからの面の切り替え (<c>crk.Profile</c>)。
+        /// 押してきたデバイスにだけ送る。
+        /// </summary>
+        public void SwitchPhoneProfile(Guid deviceId, int profile)
+        {
+            // スクリプトは UI スレッドの外を走っている。
+            Dispatcher.Invoke(() =>
+            {
+                var device = FindDevice(deviceId);
+                if (device == null) return;
+                if (profile < 0 || profile >= device.Profiles.Count) return;
+
+                ReleaseAllPressed(deviceId);
+                device.ActiveProfile = profile;
+
+                _ = ble.NotifyStateAsync(CrkProtocol.ProfileChanged(profile), deviceId);
+                Console.WriteLine("スクリプトから面の切り替え: {0} -> {1}", device.Name, profile + 1);
+
+                // UI が追従するのは、今編集しているデバイスのときだけ。
+                if (device == currentDevice) SelectProfileInUi(profile);
+            });
+        }
+
+        /// <summary>
+        /// COM が絡む処理を UI スレッドで走らせる (<c>crk.Volume</c> のため)。
+        /// AudioEndpoint は「呼び出しは UI スレッドから」という前提で書いてある。
+        /// </summary>
+        public T OnUiThread<T>(Func<T> func) => Dispatcher.Invoke(func);
 
         // ------------------------------------------------------------------
         // ウィンドウ

@@ -1,0 +1,216 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Scripting;
+using Microsoft.CodeAnalysis.Scripting;
+using System;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace CustomRemoteKey.Scripting
+{
+    /// <summary>
+    /// スクリプトから本体に頼む処理 (Phase 8)。MainWindow が実装する。
+    ///
+    /// **UI の型を出さない。** ここに WPF の型が 1 つでも入ると、
+    /// Phase 9 の Avalonia 移行でスクリプト層まで巻き込まれる
+    /// (プラグインの契約で「UI の型を渡さない」と決めたのと同じ理由)。
+    /// </summary>
+    public interface IScriptHost
+    {
+        /// <summary>
+        /// スマホの面を切り替える (0 始まり)。**指定したデバイスにだけ送る。**
+        /// </summary>
+        void SwitchPhoneProfile(Guid deviceId, int profile);
+
+        /// <summary>COM が絡む処理を UI スレッドで走らせる。</summary>
+        T OnUiThread<T>(Func<T> func);
+    }
+
+    /// <summary>
+    /// スクリプトに渡す globals。**フィールド名がそのままスクリプト中の名前になる**
+    /// ので、<c>crk</c> と書けば <see cref="Crk"/> に届く。
+    /// </summary>
+    public sealed class ScriptGlobals
+    {
+        public Crk crk;
+    }
+
+    /// <summary>
+    /// コンパイル済みのスクリプト 1 本ぶん。
+    /// </summary>
+    public sealed class CompiledScript
+    {
+        /// <summary>押したときに走らせるもの。エラーなら null。</summary>
+        public Script<object> Press { get; internal set; }
+
+        /// <summary><c>OnRelease</c> が定義されていればそれ。無ければ null。</summary>
+        public Script<object> Release { get; internal set; }
+
+        /// <summary>コンパイルエラー。無ければ null。</summary>
+        public string Errors { get; internal set; }
+
+        /// <summary><c>OnPress</c> / <c>OnRelease</c> を見つけたか (UI の説明用)。</summary>
+        public bool HasEntryPoints { get; internal set; }
+
+        public bool Ok => Errors == null;
+    }
+
+    /// <summary>
+    /// スクリプトのコンパイルと実行 (Phase 8)。
+    ///
+    /// **押した瞬間にコンパイルしない。** Roslyn の初回コンパイルは数百 ms〜数秒
+    /// かかるので、設定を読み込んだ時点で先に済ませてデリゲートを持っておく。
+    /// マクロパッドとしての値打ちは押してから動くまでの速さにあるので、
+    /// ここを守れないと機能ごと意味がなくなる。
+    /// </summary>
+    public static class ScriptHost
+    {
+        /// <summary>本体。MainWindow が起動時に自分を入れる。</summary>
+        public static IScriptHost Host { get; set; }
+
+        /// <summary>
+        /// 既定の using と参照。
+        ///
+        /// <c>AddReferences</c> であって <c>WithReferences</c> ではない。
+        /// 後者だと Roslyn が既定で入れる実行環境のアセンブリまで消えて、
+        /// <c>int</c> すら解決できなくなる。
+        ///
+        /// 本体のアセンブリも参照に入れてある。globals の型を解決するために要り、
+        /// ついでにスクリプトから <c>CustomRemoteKey.*</c> を直に触れる。
+        /// **サンドボックスは無い**という前提と矛盾しない (Goal.md 参照)。
+        /// </summary>
+        static readonly ScriptOptions Options = ScriptOptions.Default
+            .AddReferences(
+                typeof(object).Assembly,
+                typeof(Enumerable).Assembly,
+                typeof(System.Net.Http.HttpClient).Assembly,
+                typeof(System.Diagnostics.Process).Assembly,
+                typeof(System.Text.Json.JsonSerializer).Assembly,
+                typeof(ScriptHost).Assembly)
+            .AddImports(
+                "System",
+                "System.Collections.Generic",
+                "System.Linq",
+                "System.Text",
+                "System.IO",
+                "System.Threading",
+                "System.Threading.Tasks",
+                "System.Text.Json",
+                "CustomRemoteKey.Scripting");
+
+        /// <summary>
+        /// コンパイルする。**重いので呼ぶ側がスレッドプールへ逃がすこと。**
+        /// </summary>
+        public static CompiledScript Compile(string source)
+        {
+            var result = new CompiledScript();
+
+            if (string.IsNullOrWhiteSpace(source))
+            {
+                // 空でもエラーにはしない。割り当てた直後がこの状態になる。
+                result.Press = CSharpScript.Create<object>("", Options, typeof(ScriptGlobals));
+                return result;
+            }
+
+            try
+            {
+                var body = CSharpScript.Create<object>(source, Options, typeof(ScriptGlobals));
+
+                string errors = Format(body.Compile());
+                if (errors != null)
+                {
+                    result.Errors = errors;
+                    return result;
+                }
+
+                // OnPress / OnRelease が書いてあればそれを呼ぶ。
+                result.Press = FindEntryPoint(body, "OnPress");
+                result.Release = FindEntryPoint(body, "OnRelease");
+                result.HasEntryPoints = result.Press != null || result.Release != null;
+
+                // 無ければ本文そのものが押下時の処理。
+                if (result.Press == null) result.Press = body;
+                return result;
+            }
+            catch (CompilationErrorException ex)
+            {
+                result.Errors = string.Join(Environment.NewLine, ex.Diagnostics);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                result.Errors = ex.Message;
+                return result;
+            }
+        }
+
+        /// <summary>
+        /// <paramref name="name"/> という名前のメソッドが定義されているなら、
+        /// それを呼ぶだけの継続を返す。無ければ null。
+        ///
+        /// **名前をテキストで探さない。** 正規表現でメソッド宣言を見つけようとすると、
+        /// コメントや文字列の中の <c>OnPress</c> を拾って壊れる。
+        /// 呼ぶ式を実際にコンパイルしてみて、通るかどうかで判定する
+        /// (どのみち押す前に済ませる処理なので、遅くても困らない)。
+        ///
+        /// 2 通り試すのは戻り値のため。<c>async Task OnPress()</c> なら
+        /// <c>return</c> して Task を受け取り、<c>void OnPress()</c> なら受け取れない。
+        /// </summary>
+        static Script<object> FindEntryPoint(Script<object> body, string name)
+        {
+            foreach (string call in new[] { "return " + name + "();", name + "();" })
+            {
+                var candidate = body.ContinueWith<object>(call, Options);
+                if (Format(candidate.Compile()) == null) return candidate;
+            }
+            return null;
+        }
+
+        /// <summary>エラーだけを読める形にまとめる。1 つも無ければ null。</summary>
+        static string Format(System.Collections.Immutable.ImmutableArray<Diagnostic> diagnostics)
+        {
+            var errors = diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
+            if (errors.Count == 0) return null;
+
+            var text = new StringBuilder();
+            foreach (var error in errors)
+            {
+                // 行番号は 0 始まりで返るので、エディタと同じ 1 始まりに直す。
+                int line = error.Location.GetLineSpan().StartLinePosition.Line + 1;
+                text.AppendFormat("{0} 行目: {1}", line, error.GetMessage()).AppendLine();
+            }
+            return text.ToString().TrimEnd();
+        }
+
+        /// <summary>
+        /// 走らせる。**呼ぶ側は UI スレッドで待たないこと。**
+        ///
+        /// スクリプトが <c>async Task OnPress()</c> だった場合、
+        /// 本体の戻り値が Task になるので、それも待つ。ここを忘れると
+        /// 「await したのに終わる前に返ってくる」状態になる。
+        /// </summary>
+        public static async Task RunAsync(Script<object> script, Crk crk, CancellationToken ct)
+        {
+            var globals = new ScriptGlobals { crk = crk };
+
+            var state = await script.RunAsync(globals, ct).ConfigureAwait(false);
+
+            if (state.ReturnValue is Task returned)
+                await returned.ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Roslyn を暖めておく。
+        ///
+        /// 初回だけ数秒かかることがある (アセンブリの読み込みと解析器の初期化)。
+        /// スクリプトを 1 つも割り当てていない人に払わせる必要は無いので、
+        /// **設定の中にスクリプトがあるときだけ**呼ぶこと。
+        /// </summary>
+        public static void Warmup()
+        {
+            try { Compile("crk.Log(\"warmup\");"); }
+            catch { }
+        }
+    }
+}
