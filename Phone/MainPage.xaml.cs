@@ -97,6 +97,41 @@ namespace Phone
         // ペアリング済みの PC。BLE アドレスが分かるとスキャンを飛ばして直結できる。
         PairedPc _pairedPc;
 
+        /// <summary>
+        /// 利用者が「繋がっていてほしい」と思っているか (Phase 6g)。
+        /// 接続ボタンで true、切断ボタンで false。
+        /// **自分で切ったのに勝手に繋ぎ直さない**ために持つ。
+        /// </summary>
+        bool _wantConnection;
+
+        /// <summary>
+        /// 切断ボタンで切ったか。画面を出し入れするたびに自動接続が走ると、
+        /// **切る手段が無くなる**。もう一度「接続」を押すまで自動では繋がない。
+        /// </summary>
+        bool _userDisconnected;
+
+        /// <summary>
+        /// 再接続の待ち時間。1 回目は待たない (探索が 1 秒で終わるようになったので、
+        /// 落ちた直後に試すのが一番速い)。粘るほど間隔を空けて電池を守る。
+        ///
+        /// PC が消えている間はここで頭打ちのまま回り続ける。**1 回あたりの
+        /// 費用が小さいことが前提**なので、輪からは遅い経路を使わない
+        /// (`allowSlowScan: false`)。
+        /// </summary>
+        static readonly int[] RetryDelaysMs = [0, 1000, 3000, 8000, 20000, 30000, 60000];
+
+        /// <summary>走っている再接続の輪。二重に回さないための印も兼ねる。</summary>
+        CancellationTokenSource _reconnect;
+
+        /// <summary>
+        /// 今まさに接続を試している最中か。
+        ///
+        /// **これが無いと再接続が二重に走る。** 探索は候補に繋いでは離すので、
+        /// その離した分が切断イベントとして上がってくる。それを「落ちた」と
+        /// 受け取ると、走っている接続の裏でもう 1 本接続を始めてしまう。
+        /// </summary>
+        bool _connecting;
+
         // PC から届いたボタンラベル。プロファイルを切り替えても正しく出せるよう保持する。
         readonly Dictionary<(int Profile, int ButtonId), string> _labels = new();
 
@@ -125,6 +160,7 @@ namespace Phone
 
             _ble.Log += AppendLog;
             _ble.StateReceived += OnStateReceived;
+            _ble.Disconnected += OnBleDisconnected;
 
             Instance = this;
         }
@@ -561,6 +597,11 @@ namespace Phone
             {
                 if (_ble.IsConnected)
                 {
+                    // **先に意思を下ろす。** 切断イベントが上がってから
+                    // 下ろしたのでは、その隙に再接続の輪が回り始める。
+                    _wantConnection = false;
+                    _userDisconnected = true;
+                    StopAutoReconnect();
                     await _ble.DisconnectAsync();
                 }
                 else
@@ -570,7 +611,18 @@ namespace Phone
                         AppendLog("BLE の権限が許可されませんでした。");
                         return;
                     }
-                    if (await _ble.ConnectAsync(_pairedPc))
+                    _wantConnection = true;
+                    _userDisconnected = false;
+
+                    _connecting = true;
+                    bool connected;
+                    try { connected = await _ble.ConnectAsync(_pairedPc); }
+                    finally { _connecting = false; }
+
+                    // 押して駄目だったときも、そのまま粘る。
+                    if (!connected) StartAutoReconnect();
+
+                    if (connected)
                     {
                         // Phase 6f: PC の ActiveProfile は保存こそされないが、
                         // **PC アプリが動いている限りメモリに残る**。こちらが
@@ -710,6 +762,94 @@ namespace Phone
             }
 
             UpdateConnectionState();
+
+            // Phase 6g: ペアリング済みなら押さずに繋ぐ。
+            if (_pairedPc is not null && !_ble.IsConnected && !_userDisconnected)
+            {
+                _wantConnection = true;
+                StartAutoReconnect();
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 6g: 自動再接続
+        //
+        // 6f までは毎回「接続」を押していた。押さずに済むようにするだけの話だが、
+        // **探索が速くなるまでは入れてはいけない機能**だった。以前は 1 回の
+        // 探索に 2〜3 分かかり、その間ずっと近くの他人の機器に片っ端から
+        // 繋ぎに行っていた (Goal.md「接続が遅い理由と直し方 (6g)」)。
+        // 今は絞り込みが 1 秒で終わるので、繰り返しても実害が無い。
+        // ------------------------------------------------------------------
+
+        /// <summary>接続が失われたとき。利用者が望んでいるなら繋ぎ直す。</summary>
+        void OnBleDisconnected()
+        {
+            if (!_wantConnection) return;
+            MainThread.BeginInvokeOnMainThread(StartAutoReconnect);
+        }
+
+        /// <summary>再接続の輪を回し始める。既に回っていれば何もしない。</summary>
+        void StartAutoReconnect()
+        {
+            if (!_wantConnection || _pairedPc is null) return;
+            if (_reconnect is not null) return;
+            if (_connecting) return;
+            if (_ble.IsConnected) return;
+
+            var cts = new CancellationTokenSource();
+            _reconnect = cts;
+            _ = ReconnectLoopAsync(cts);
+        }
+
+        void StopAutoReconnect()
+        {
+            _reconnect?.Cancel();
+            _reconnect = null;
+        }
+
+        async Task ReconnectLoopAsync(CancellationTokenSource cts)
+        {
+            var ct = cts.Token;
+            try
+            {
+                for (int attempt = 0; ; attempt++)
+                {
+                    int delay = RetryDelaysMs[Math.Min(attempt, RetryDelaysMs.Length - 1)];
+                    if (delay > 0) await Task.Delay(delay, ct);
+
+                    // 待っている間に事情が変わることがある。毎周確かめる。
+                    if (ct.IsCancellationRequested || !_wantConnection) return;
+                    if (_ble.IsConnected) return;
+                    if (_pairedPc is null) return;
+
+                    AppendLog($"自動接続を試します ({attempt + 1} 回目)。");
+
+                    _connecting = true;
+                    bool ok;
+                    try { ok = await _ble.ConnectAsync(_pairedPc, ct: ct, allowSlowScan: false); }
+                    finally { _connecting = false; }
+
+                    if (ok)
+                    {
+                        // 6f と同じ理由で、繋がったら今の面を名乗る。
+                        await _ble.SendProfileChangeAsync(ProfileMode);
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 切断ボタンか画面の終了。何も言わずに畳む。
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"自動接続で例外: {ex.Message}");
+            }
+            finally
+            {
+                if (ReferenceEquals(_reconnect, cts)) _reconnect = null;
+                MainThread.BeginInvokeOnMainThread(UpdateConnectionState);
+            }
         }
 
         private async void ToolbarItem_Clicked(object sender, EventArgs e)

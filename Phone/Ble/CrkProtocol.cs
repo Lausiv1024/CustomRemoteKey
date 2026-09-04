@@ -16,6 +16,28 @@ internal static class CrkProtocol
     public const int DesiredMtu = 247;
 
     /// <summary>
+    /// スキャンを絞るのに使う UUID。**自前のサービス UUID ではない。**
+    ///
+    /// Windows の `GattServiceProvider` はカスタムサービスの 128bit UUID を
+    /// 広告に載せない (6g で「広告のどこにも入っていない」ことを直接確認した)。
+    /// 代わりに **Device Information Service (0x180A) を Complete 16bit list として
+    /// 載せている**。フィルタに使えるのはこれだけ。
+    ///
+    /// 一般的な UUID なので他人の機器も引っかかりうる。**当たりかどうかは
+    /// 必ず接続してサービスの有無で確かめること。** 実測では周囲 14 台のうち
+    /// これを出していたのは PC 1 台だけだった。
+    /// </summary>
+    public static readonly Guid ScanFilterUuid = new("0000180a-0000-1000-8000-00805f9b34fb");
+
+    /// <summary>
+    /// PC の広告の見た目 (6g の実測)。`[Flags:0x18][UuidsComplete16Bit:180A]` の 2 つだけで、
+    /// ローカル名は載っていない (`IsDiscoverable=false` のため)。
+    /// これに合う相手を先に試す。合わなくても候補からは外さない
+    /// (Windows の版が変われば形も変わりうるので、絞り込みには使うが除外はしない)。
+    /// </summary>
+    public const byte ExpectedAdvertisementFlags = 0x18;
+
+    /// <summary>
     /// 期待するプロトコルの版。**PC 側と同じ値でなければならない。**
     /// 食い違ったまま読むと PC 名がずれて化けるだけなので、接続を中止する。
     /// </summary>

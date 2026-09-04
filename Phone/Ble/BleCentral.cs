@@ -120,6 +120,16 @@ internal sealed class BleCentral
     public event Action<string> Log;
     public event Action<byte[]> StateReceived;
 
+    /// <summary>
+    /// 接続が失われた (Phase 6g)。**自分で切ったときにも上がる**ので、
+    /// 繋ぎ直すかどうかは受け取った側が決めること。
+    ///
+    /// 候補を確かめるために繋いだ相手を離すときにも上がる。
+    /// 「繋がっていないこと」だけを根拠に繋ぎ直すと、探索中に自分で
+    /// 自分を蹴り続ける輪になる。
+    /// </summary>
+    public event Action Disconnected;
+
     public bool IsConnected => _device is { State: DeviceState.Connected } && _control is not null;
 
     /// <summary>
@@ -138,11 +148,13 @@ internal sealed class BleCentral
         {
             Report($"接続が切れました: {e.Device?.Name}");
             Cleanup();
+            Disconnected?.Invoke();
         };
         _adapter.DeviceDisconnected += (_, e) =>
         {
             Report($"切断されました: {e.Device?.Name}");
             Cleanup();
+            Disconnected?.Invoke();
         };
     }
 
@@ -166,8 +178,16 @@ internal sealed class BleCentral
     /// 「片っ端から繋いでサービスを確認する」しかなく遅い。分かっているなら直結が確実。
     /// 省略すると <paramref name="pc"/> のアドレスを使う。
     /// </param>
+    /// <param name="allowSlowScan">
+    /// 絞り込みで見つからなかったとき、フィルタなしの全部スキャンまで落ちてよいか
+    /// (Phase 6g)。**自動再接続からは false にすること。**
+    /// あちらは 10 秒のスキャンに加えて候補 8 台へ 10 秒ずつ繋ぎに行くので、
+    /// PC が消えている間ずっと繰り返すと電池を食い、近くの他人の機器を
+    /// 叩き続けることになる。手で「接続」を押したときだけ使う保険。
+    /// </param>
     public async Task<bool> ConnectAsync(
-        PairedPc pc, string bleAddress = null, CancellationToken ct = default)
+        PairedPc pc, string bleAddress = null, CancellationToken ct = default,
+        bool allowSlowScan = true)
     {
         bleAddress ??= pc?.BleAddress;
 
@@ -184,8 +204,29 @@ internal sealed class BleCentral
             return false;
         }
 
-        var device = await TryGetKnownDeviceAsync(bleAddress, ct) ?? await ScanForServerAsync(ct);
-        if (device is null) return false;
+        // Phase 6g: 経路の順番は「相手がどれだけ分かっているか」で変える。
+        //
+        //   ペアリング中 (pc == null): QR のアドレスが利用者の意思そのもの。
+        //     まず直結して、その PC に確実に繋ぐ。
+        //   再接続 (pc != null): 直結は**外れることの方が多い** (PC は RPA を
+        //     広告するので QR の公開アドレスでは繋がらない)。3 秒を捨てるだけなので、
+        //     0.5 秒で見つかる絞り込みスキャンを先に回す。
+        //
+        // 一番遅いフィルタなしスキャンは、どちらの経路でも最後の保険。
+        var device = pc is null
+            ? await TryGetKnownDeviceAsync(bleAddress, ct) ?? await ScanFilteredAsync(ct)
+            : await ScanFilteredAsync(ct) ?? await TryGetKnownDeviceAsync(bleAddress, ct);
+
+        if (device is null && allowSlowScan)
+        {
+            Report("絞り込みで見つからず。フィルタなしで再スキャンします。");
+            device = await ScanUnfilteredAsync(ct);
+        }
+        if (device is null)
+        {
+            if (!allowSlowScan) Report("見つかりませんでした。");
+            return false;
+        }
 
         _paired = pc;
         ConnectedAddress = bleAddress;
@@ -256,8 +297,13 @@ internal sealed class BleCentral
         {
             Report($"アドレス直結を試します: {PairingQr.ToDisplay(bleAddress)}");
 
+            // Phase 6g: 15 秒 -> 3 秒。**この経路は当たらないことの方が多い**
+            // (PC は RPA を広告するので、QR に載っている公開アドレスでは繋がらない)。
+            // 当たるのは Android がそのアドレスを学習済みのときだけで、
+            // そのときは 200〜600ms で返る。待つ意味があるのはそこまで。
+            // 外れたときは 0x180A のスキャンが 1 秒以内に見つける。
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
 
             var device = await _adapter.ConnectToKnownDeviceAsync(
                 deviceId.Value,
@@ -379,49 +425,112 @@ internal sealed class BleCentral
         }
     }
 
-    async Task<IDevice> ScanForServerAsync(CancellationToken ct)
+    /// <summary>絞り込みスキャンを打ち切るまで。見つかるのは実測 0.5 秒前後。</summary>
+    const int FilteredScanTimeoutMs = 4000;
+
+    /// <summary>
+    /// 0x180A で絞ってスキャンする。**PC の見た目に合う相手が出たら即打ち切る。**
+    /// 一般的な UUID なので、当たりかどうかは接続してサービスの有無で確かめる。
+    /// </summary>
+    async Task<IDevice> ScanFilteredAsync(CancellationToken ct)
     {
-        // PC 側はローカル名を載せられないため、Service UUID でフィルタする。
-        // (Windows の GattServiceProvider は任意のローカル名を指定できず、
-        //  名前を載せると 31 バイトのアドバタイズ枠を超えてしまう)
-        var found = new TaskCompletionSource<IDevice>();
+        var seen = new Dictionary<Guid, IDevice>();
+        var looksRight = new TaskCompletionSource<bool>();
 
         void OnDiscovered(object sender, DeviceEventArgs e)
         {
-            Report($"発見: {e.Device.Name ?? "(名前なし)"} RSSI={e.Device.Rssi}");
-            found.TrySetResult(e.Device);
+            var d = e.Device;
+            if (!seen.TryAdd(d.Id, d)) return;
+
+            bool match = LooksLikeServer(d);
+            var seenRecords = d.AdvertisementRecords is null ? "-"
+                : string.Join(" ", d.AdvertisementRecords.Select(r =>
+                    $"{r.Type}={(r.Data is null ? "null" : Convert.ToHexString(r.Data))}"));
+            Report($"  候補: {d.Name ?? "(名前なし)"} RSSI={d.Rssi}{(match ? " (見た目が一致)" : "")} [{seenRecords}]");
+            if (match) looksRight.TrySetResult(true);
         }
 
         _adapter.DeviceDiscovered += OnDiscovered;
         _adapter.ScanMode = ScanMode.LowLatency;
-        _adapter.ScanTimeout = 15000;
+        _adapter.ScanTimeout = FilteredScanTimeoutMs;
 
         try
         {
-            Report("スキャン中 (Service UUID フィルタ)...");
-            _adapter.ScanTimeout = 8000;
+            Report("スキャン中 (0x180A で絞り込み)...");
             var scan = _adapter.StartScanningForDevicesAsync(
-                new ScanFilterOptions { ServiceUuids = [CrkProtocol.ServiceUuid] },
+                new ScanFilterOptions { ServiceUuids = [CrkProtocol.ScanFilterUuid] },
                 deviceFilter: null,
                 allowDuplicatesKey: false,
                 cancellationToken: ct);
 
-            var completed = await Task.WhenAny(found.Task, scan);
+            await Task.WhenAny(looksRight.Task, scan);
             await _adapter.StopScanningForDevicesAsync();
-
-            if (completed == found.Task)
-                return await found.Task;
         }
         finally
         {
             _adapter.DeviceDiscovered -= OnDiscovered;
         }
 
-        // フィルタで見つからないことがある。Windows の GattServiceProvider は
-        // アドバタイズに Service UUID を載せないことがあり、その場合
-        // Android の ScanFilter では引っかからない。
-        Report("フィルタで見つからず。フィルタなしで再スキャンします。");
-        return await ScanUnfilteredAsync(ct);
+        if (seen.Count == 0) return null;
+
+        // 見た目が合うものを先に、あとは電波の強い順。
+        var order = seen.Values
+            .OrderByDescending(LooksLikeServer)
+            .ThenByDescending(d => d.Rssi)
+            .ToList();
+
+        Report($"{order.Count} 台が該当。順に確かめます。");
+        return await ProbeCandidatesAsync(order, ct);
+    }
+
+    /// <summary>
+    /// 広告の見た目が PC のものか。**これで候補を捨てはしない。**
+    /// 並べる順と、スキャンを打ち切ってよいかの判断に使うだけ。
+    ///
+    /// 6g の実測で分かった広告の中身:
+    /// ```
+    /// Flags=18  UuidsComplete16Bit=180A  UuidsComplete128Bit=074A67BF...15BCEABA
+    /// ```
+    /// **128bit の方はこちらのサービス UUID そのもの。** ただし
+    /// これはスキャン応答に載っているらしく、`ScanFilter` に
+    /// この UUID を指定しても引っかからない (Android の
+    /// オフロードフィルタが 128bit を扱いきれていない)。
+    /// 拾えたあとで見る分には確実な印なので、ここで使う。
+    /// </summary>
+    static bool LooksLikeServer(IDevice device)
+    {
+        // こちらのサービス UUID が載っていれば、それ以上確かな印は無い。
+        if (AdvertisesOurService(device)) return true;
+
+        var records = device.AdvertisementRecords;
+        if (records is null || records.Count == 0) return false;
+
+        bool flags = false, deviceInfo = false;
+        foreach (var r in records)
+        {
+            if (r.Data is null) continue;
+            switch (r.Type)
+            {
+                case AdvertisementRecordType.Flags:
+                    if (r.Data.Length == 1 && r.Data[0] == CrkProtocol.ExpectedAdvertisementFlags)
+                        flags = true;
+                    break;
+
+                case AdvertisementRecordType.UuidsComplete16Bit:
+                    // 0x180A (Device Information Service)。
+                    // **並びは両方見る。** BLE の線上はリトルエンディアン (0A 18) だが、
+                    // Plugin.BLE が渡してくるのは 18 0A の並びだった (実測)。
+                    if (r.Data.Length == 2
+                        && ((r.Data[0] == 0x18 && r.Data[1] == 0x0A)
+                            || (r.Data[0] == 0x0A && r.Data[1] == 0x18)))
+                        deviceInfo = true;
+                    break;
+            }
+        }
+
+        // 128bit が拾えていないとき用の弱い判定。スキャン応答が
+        // まだ届いていない段階ではこちらで拾う。
+        return flags && deviceInfo;
     }
 
     /// <summary>
@@ -468,7 +577,9 @@ internal sealed class BleCentral
         }
 
         // Windows の GattServiceProvider はカスタムサービスの UUID を
-        // アドバタイズに載せない。よって「接続してサービスを列挙する」でしか判定できない。
+        // アドバタイズに載せない。よってここでは「接続してサービスを列挙する」でしか
+        // 判定できない。**この経路に来る時点で 0x180A の絞り込みが外れている**ので、
+        // 広告の形について何も仮定できない。
         //
         // **名前で絞ってはいけない。** PC 側は 31 バイトの枠に収めるため
         // IsDiscoverable=false で広告しており、名前を載せていない。
@@ -483,7 +594,15 @@ internal sealed class BleCentral
             .ToList();
 
         Report($"{candidates.Count} 台を検出。うち {probeTargets.Count} 台に接続して確認します。");
+        return await ProbeCandidatesAsync(probeTargets, ct);
+    }
 
+    /// <summary>
+    /// 候補に順に繋いで、こちらのサービスを持っているか確かめる。
+    /// 持っていればその <see cref="IDevice"/> をそのまま返す (接続は張ったまま)。
+    /// </summary>
+    async Task<IDevice> ProbeCandidatesAsync(List<IDevice> probeTargets, CancellationToken ct)
+    {
         foreach (var d in probeTargets)
         {
             if (ct.IsCancellationRequested) break;
