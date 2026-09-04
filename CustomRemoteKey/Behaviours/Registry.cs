@@ -1,4 +1,4 @@
-using CustomRemoteKey.Behaviours.Views;
+﻿using CustomRemoteKey.Behaviours.Views;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -70,6 +70,16 @@ namespace CustomRemoteKey.Behaviours
                 PlaySoundBehaviour.KindName, "音声再生",
                 () => new PlaySoundBehaviour(),
                 b => new PlaySoundBehaviourView((PlaySoundBehaviour)b)),
+
+            new BehaviourEntry(
+                LaunchBehaviour.KindName, "アプリ / ファイルを開く",
+                () => new LaunchBehaviour(),
+                b => new LaunchBehaviourView((LaunchBehaviour)b)),
+
+            new BehaviourEntry(
+                TypeTextBehaviour.KindName, "定型文の入力",
+                () => new TypeTextBehaviour(),
+                b => new TypeTextBehaviourView((TypeTextBehaviour)b)),
         };
 
         static readonly List<SliderBehaviourEntry> sliderEntries = new List<SliderBehaviourEntry>

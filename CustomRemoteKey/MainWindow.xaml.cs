@@ -719,15 +719,29 @@ namespace CustomRemoteKey
             var entry = BehaviourRegistry.FromIndex(Profiles.SelectedIndex);
             if (entry == null)
             {
+                ReleaseBehaviour(config.Behaviour);
                 config.Behaviour = null;
             }
             else if (config.Behaviour == null || config.Behaviour.Kind != entry.Kind)
             {
+                ReleaseBehaviour(config.Behaviour);
                 config.Behaviour = entry.Create();
             }
 
             UpdateSettingUI(config.Behaviour);
             MarkConfigDirty();
+        }
+
+        /// <summary>
+        /// 差し替えで捨てる Behaviour の後始末 (Phase 7)。
+        ///
+        /// **音声再生は捨てっぱなしにできない。** WinRT の MediaPlayer を
+        /// 抱えており、割り当てを変えるたびに残ると音声のグラフが積み上がる。
+        /// ホットキーの方も押しっぱなしの解除を兼ねる。
+        /// </summary>
+        static void ReleaseBehaviour(ButtonBehaviour behaviour)
+        {
+            if (behaviour is IDisposable disposable) disposable.Dispose();
         }
 
         private void ProfName_TextChanged(object sender, TextChangedEventArgs e)

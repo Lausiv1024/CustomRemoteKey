@@ -1,4 +1,4 @@
-using System.Text.Json.Serialization;
+﻿using System.Text.Json.Serialization;
 
 namespace CustomRemoteKey.Behaviours
 {
@@ -23,6 +23,8 @@ namespace CustomRemoteKey.Behaviours
     [JsonPolymorphic]
     [JsonDerivedType(typeof(HotKeyBehaviour), HotKeyBehaviour.KindName)]
     [JsonDerivedType(typeof(PlaySoundBehaviour), PlaySoundBehaviour.KindName)]
+    [JsonDerivedType(typeof(LaunchBehaviour), LaunchBehaviour.KindName)]
+    [JsonDerivedType(typeof(TypeTextBehaviour), TypeTextBehaviour.KindName)]
     public abstract class ButtonBehaviour : BehaviourBase
     {
         public abstract void OnPressed();
