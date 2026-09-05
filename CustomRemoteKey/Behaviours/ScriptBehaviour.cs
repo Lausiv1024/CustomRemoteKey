@@ -116,6 +116,12 @@ namespace CustomRemoteKey.Behaviours
 
         public const int DefaultTimeoutMs = 5000;
 
+        /// <summary>
+        /// 打ち切りを頼んでから、本当に止まったか見届けるまでの猶予。
+        /// 実測では差し込んだ確認が数ミリ秒で効くので、1 秒あれば足りる。
+        /// </summary>
+        const int GraceMs = 1000;
+
         // ------------------------------------------------------------------
         // コンパイル
         // ------------------------------------------------------------------
@@ -411,11 +417,13 @@ namespace CustomRemoteKey.Behaviours
         /// 実際に走らせる。伝えたいことがあれば文字列で返す (無ければ null)。
         /// <paramref name="slot"/> の枠は**この中で必ず一度だけ**空ける。
         ///
-        /// <para><b>制限時間を過ぎても、走っているスレッドは殺せない。</b>
+        /// <para><b>スレッドは殺せない。頼んで抜けてもらう。</b>
         /// .NET Core に <c>Thread.Abort</c> は無い (呼ぶと
-        /// PlatformNotSupportedException)。できるのは打ち切りを頼むことだけで、
-        /// <c>crk</c> のメソッドはどれも頭でそれを見るので、crk を呼ぶスクリプトは
-        /// 次の呼び出しで死ぬ。<b>crk を一度も呼ばないループだけは止まらない。</b>
+        /// PlatformNotSupportedException)。打ち切りを見る場所は 2 つあって、
+        /// <c>crk</c> のメソッドの頭と、<see cref="Scripting.LoopGuard"/> が
+        /// ループの本体の頭に差し込んだ <c>ScriptGuard.Tick()</c>。
+        /// これで <c>while(true){n++;}</c> も止まる。
+        /// <b>残る抜けは <c>goto</c> で組んだループと無限再帰。</b>
         /// そのときは枠を空けないままにして、そのボタンを黙らせる
         /// (アプリ全体は生きたままにできる)。</para>
         /// </summary>
@@ -439,12 +447,28 @@ namespace CustomRemoteKey.Behaviours
                 return Describe(work);
             }
 
-            // 間に合わなかった。打ち切りを頼んで、待つのはやめる。
+            // 間に合わなかった。打ち切りを頼む。
+            ScriptGuard.BeginCancel();
             cts.Cancel();
 
-            // 本当に終わったところで枠を空ける。終わらなければ空かない。
+            // **効いたかどうかまで見てから返す。** 差し込んだ確認のおかげで
+            // ふつうは数ミリ秒で死ぬので、「頼みました」で終わらせると
+            // 止まったのか止まっていないのか分からない報告になる。
+            var stopped = await Task.WhenAny(work, Task.Delay(GraceMs)).ConfigureAwait(false);
+            if (stopped == work)
+            {
+                ScriptGuard.EndCancel();
+                cts.Dispose();
+                FreeSlot(slot);
+                return string.Format("スクリプトが {0} ミリ秒を超えたので打ち切りました。", timeout);
+            }
+
+            // 打ち切りの届かないループ (goto で組んだものなど)。待つのはやめる。
+            // 本当に終わったところで枠を空ける。終わらなければ空かない
+            // = このボタンだけ黙る。アプリは生きたままにできる。
             _ = work.ContinueWith(t =>
             {
+                ScriptGuard.EndCancel();
                 cts.Dispose();
                 FreeSlot(slot);
 
@@ -452,7 +476,9 @@ namespace CustomRemoteKey.Behaviours
                 if (message != null) Console.WriteLine(message);
             }, TaskScheduler.Default);
 
-            return string.Format("スクリプトが {0} ミリ秒を超えたので中断を頼みました。", timeout);
+            return string.Format(
+                "スクリプトが {0} ミリ秒を超えました。打ち切りを頼みましたが、まだ止まりません"
+                + " (goto で組んだループや無限再帰はここまで届きません)。", timeout);
         }
 
         bool TakeSlot(int slot) =>

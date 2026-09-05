@@ -124,12 +124,17 @@ namespace CustomRemoteKey.Scripting
             {
                 var body = CSharpScript.Create<object>(source, Options, typeof(ScriptGlobals));
 
+                // **診断は書き換える前のソースから採る。** ユーザーが見ている
+                // 文字列と行番号を食い違わせないため (Goal.md「暴走を止める」)。
                 string errors = Format(body.Compile());
                 if (errors != null)
                 {
                     result.Errors = errors;
                     return result;
                 }
+
+                // 走らせるのは、ループに打ち切りの確認を差し込んだ方。
+                body = Guarded(source, body);
 
                 // OnPress / OnRelease が書いてあればそれを呼ぶ。
                 result.Press = FindEntryPoint(body, "OnPress");
@@ -150,6 +155,41 @@ namespace CustomRemoteKey.Scripting
                 result.Errors = ex.Message;
                 return result;
             }
+        }
+
+        /// <summary>
+        /// ループに打ち切りの確認を差し込んだものを返す
+        /// (<see cref="LoopGuard"/>、Phase 8c)。
+        ///
+        /// ループが無ければ <paramref name="original"/> をそのまま返すので、
+        /// **ループを書いていないスクリプトは 2 度コンパイルしない。**
+        ///
+        /// 差し込んだ方がコンパイルできなかったときは、元の方で走らせる。
+        /// 打ち切れなくなるだけで、動くものが動かなくなるよりましなので。
+        /// </summary>
+        static Script<object> Guarded(string source, Script<object> original)
+        {
+            string injected;
+            try
+            {
+                injected = LoopGuard.Inject(source);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("スクリプトに打ち切りを差し込めませんでした: {0}", ex.Message);
+                return original;
+            }
+
+            if (ReferenceEquals(injected, source)) return original;
+
+            var guarded = CSharpScript.Create<object>(injected, Options, typeof(ScriptGlobals));
+
+            string errors = Format(guarded.Compile());
+            if (errors == null) return guarded;
+
+            Console.WriteLine("打ち切りを差し込んだ方がコンパイルできないので、元のまま走らせます:{0}{1}",
+                Environment.NewLine, errors);
+            return original;
         }
 
         /// <summary>
@@ -201,6 +241,10 @@ namespace CustomRemoteKey.Scripting
         {
             var globals = new ScriptGlobals { crk = crk };
 
+            // ループに差し込んだ ScriptGuard.Tick() がこれを見る。
+            // ここは Task.Run の中なので、置いても呼び出し元には漏れない。
+            ScriptGuard.Enter(ct);
+
             var state = await script.RunAsync(globals, ct).ConfigureAwait(false);
 
             if (state.ReturnValue is Task returned)
@@ -216,7 +260,9 @@ namespace CustomRemoteKey.Scripting
         /// </summary>
         public static void Warmup()
         {
-            try { Compile("crk.Log(\"warmup\");"); }
+            // ループを 1 つ入れてある。構文木の書き換えと 2 度目のコンパイルまで
+            // 暖めておかないと、最初のループつきスクリプトがそのぶん待たされる。
+            try { Compile("for (int i = 0; i < 1; i++) crk.Log(i);"); }
             catch { }
         }
     }

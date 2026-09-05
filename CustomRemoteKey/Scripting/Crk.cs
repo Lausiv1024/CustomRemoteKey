@@ -18,9 +18,10 @@ namespace CustomRemoteKey.Scripting
     /// <see cref="IScriptHost"/> 越しに本体へ投げる。
     ///
     /// **すべての公開メソッドは頭で <see cref="CancellationToken"/> を見る。**
-    /// タイムアウトしたスクリプトを止められる唯一の手段がこれで、
-    /// crk を一度も呼ばないループだけは止められない
-    /// (Goal.md「打ち切れないスクリプトがある」)。
+    /// これが打ち切りを見る 1 つ目の場所。もう 1 つは
+    /// <see cref="LoopGuard"/> がループの本体に差し込む <c>ScriptGuard.Tick()</c> で、
+    /// crk を一度も呼ばないループはそちらで止まる
+    /// (Goal.md「暴走したスクリプトを止める (Phase 8c)」)。
     /// </summary>
     public sealed class Crk
     {
