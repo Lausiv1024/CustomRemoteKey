@@ -1286,6 +1286,88 @@ Phase 8 の仕様に「AvalonEdit などは入れない」と書いたが、あ�
 **外部ファイル (8b) を先に入れたのは、これが転ばぬ先の杖になるから。**
 内蔵エディタが間に合わなくても、VS Code で書いて保存すれば動く。
 
+## Phase 9 の仕様 (Avalonia 移行)
+
+### 何を載せ替えるのか (着手前に数えた)
+
+Phase 4 の「データと設定 UI の分離」が効いていて、**UI 以外に WPF は入っていない**。
+BLE・Model・Behaviour のデータ層・Scripting はどれも触らずに済む。
+
+| 載せ替える | 行数 | 中身 |
+|---|---|---|
+| `MainWindow.xaml(.cs)` | 107 + 1364 | ほぼロジック。UI は Grid とボタンだけ |
+| `AddDevice.xaml(.cs)` | 44 + 197 | QR とペアリング |
+| `App.xaml(.cs)` | 15 + 102 | タスクトレイ |
+| Behaviour の View 6 本 | 692 | 素のコントロールのみ |
+
+**触らない**: `Ble/` (1429+343+205+42)、`Model/`、`Behaviours/` のデータ層、
+`Scripting/`、`Native/`。
+
+### 置き換えの対応表
+
+| WPF | Avalonia | 備考 |
+|---|---|---|
+| `ModernWpf` (`SimpleStackPanel` / `ThemeResources`) | 標準の Fluent テーマ + `StackPanel` | Avalonia の `StackPanel` は `Spacing` を持つ |
+| `Hardcodet.NotifyIcon.Wpf` | `TrayIcon` (Avalonia 内蔵) | パッケージが 1 つ減る |
+| `Visibility` (3 値) | `IsVisible` (bool) | 10 か所 |
+| `CheckBox` の `Checked`/`Unchecked` | `IsCheckedChanged` (1 本) | 2 か所 |
+| `MessageBox.Show` | 自前の小さいダイアログ | **1 か所だけ**なので依存を足さない |
+| `BitmapImage` | `Avalonia.Media.Imaging.Bitmap` | QR は `PngByteQRCode` の PNG なのでどちらでも読める |
+| `DispatcherTimer` / `Dispatcher.Invoke` | `Avalonia.Threading` の同名 / `Dispatcher.UIThread.Invoke` | |
+
+### 決めたこと
+
+- **プロジェクトは割らない。** TFM は `net10.0-windows10.0.22621.0` のまま
+  (`Windows.Devices.Bluetooth` の GATT サーバに要る)。Avalonia 12.1.2 は
+  `net10.0` を持っているのでそのまま載る。**PC 側が Windows 専用なのは
+  BLE ペリフェラルの都合**で、UI の都合ではない。UI から WPF が消えれば
+  「将来 BLE を差し替えれば TFM も外せる」形になる。
+- **Avalonia 12.1.2** (2026 年 9 月時点の安定版)。`RoslynPad.Editor.Avalonia`
+  5.0.0 が要求するのは 12.0.3 なので、上に寄せて 8c-2 で確かめる。
+- **STA が要る。** `AudioEndpoint` の COM と `KeyboardHook` の Win32 フックは
+  UI スレッドが STA でメッセージを回していることに依存している。
+  Avalonia の `Main` には `[STAThread]` を付ける。
+
+### 段取り
+
+- **9a — UI 以外から WPF/WinForms を抜く** (WPF のまま動くことを確認する)。
+  載せ替えの当日に触る量を減らすため、先に済ませる。
+- **9b — Avalonia に載せ替える**。
+- **9c — `RoslynPad.Editor.Avalonia` の検証** (「エディタの内蔵」の 4 項目)。
+  これが通れば 8c-2 に進む。
+
+## Avalonia 移行の下ごしらえ (Phase 9a) ✅ 完了
+
+**WinForms を丸ごと外した。** 参照していた理由は
+`HotKeyBehaviourView` が `KeysConverter.ConvertToString` を 1 か所で
+呼んでいたことだけ。表示 1 つのために UI フレームワークを 1 つ抱えていた。
+
+`Native/VirtualKeys.cs` に仮想キーコードと名前の表を置き、
+**ホットキーの表示とスクリプトの `crk.Key("ctrl+shift+s")` の読み取りを
+同じ表に通した**。片方だけ直して呼び名が食い違うことがなくなる。
+
+踏んだこと 2 つ:
+
+- **修飾キーが左右非依存のコードに化けた。** 表には
+  `0x10`(Shift) と `0xA0`(左Shift) の両方が「Shift」として入っているので、
+  名前から引くと先に見つかった `0x10` が返る。Phase 7 以来 `SendInput` に
+  流しているのは左のコードなので、**別名表で左に固定**した。
+- **`"menu"` は Alt。** Win32 の `VK_MENU` が Alt なので、`0x5D`
+  (右クリックキー) を "Menu" と名付けると既存のスクリプトの意味が変わる。
+  `0x5D` は "Apps" にして、`"menu"` は Alt のままにした。
+
+ついでに死んでいた `Util.cs` (`ToBitmapImage` / `Hash` とも呼ばれていない) を消した。
+`ToBitmapImage` は WPF の `BitmapImage` を返すので、残していれば移行対象に見えた。
+
+#### 検証
+
+| | 確かめたこと | 結果 |
+|---|---|---|
+| 35 | 実際の設定に入っている 19 種のキーの表示 | すべて正しい。`0xBE` は `KeysConverter` の `Oemperiod` より読める `.` になった |
+| 36 | `crk.Key` の読み取り 10 通り | Phase 8 と同じコードを返す。`F25` / `zzz` は読めないと返す |
+| 37 | アプリで実際の表示を見る | `Control + V` / `Win + Shift + S` / `Backspace` / `.` |
+| 38 | 出力に WinForms が残っていないか | `System.Windows.Forms.dll` なし |
+
 ## プラグインの方針 (Phase 10)
 
 **まだ着手しない。** Avalonia の後。ここには「後で困らないために今決めておくこと」
@@ -1962,9 +2044,12 @@ Phase 5b の実機検証で **Camera.MAUI 1.5.1 では QR を読めない**こ�
   - **8c-2 — エディタの内蔵** 未着手。`RoslynPad.Editor` を採る方針
     (「エディタの内蔵」参照)。**Phase 9 で動作を確かめてから入れる。**
 - **Phase 9 — Avalonia移行**
-  BLEとロジックが安定してからUIを載せ替える。
-  **`RoslynPad.Editor.Avalonia` が実際に補完まで動くかの検証を含める**
-  (「エディタの内蔵 (Phase 8c-2 で検討)」の 4 項目)。
+  BLEとロジックが安定してからUIを載せ替える (「Phase 9 の仕様」参照)。
+  - **9a — 下ごしらえ** ✅ 完了。UI 以外から WPF/WinForms を抜いた
+    (「Avalonia 移行の下ごしらえ」参照)。
+  - **9b — 載せ替え** 着手中。
+  - **9c — `RoslynPad.Editor.Avalonia` の検証**
+    (「エディタの内蔵 (Phase 8c-2 で検討)」の 4 項目)。これが通れば 8c-2 へ。
 - **Phase 10 — プラグイン**
   他人が書いたものを足せるようにする (「プラグインの方針 (Phase 10)」参照)。
   **Avalonia の後でなければならない。**
@@ -2058,4 +2143,6 @@ Phase 5b の実機検証で **Camera.MAUI 1.5.1 では QR を読めない**こ�
   (「接続が遅い理由と直し方 (6g)」参照)。
   **ただし「PC アプリだけ落ちた」場合は今も気づけない。** Windows が
   GATT の登録を保持し続けるため (同節の「残っている穴」参照)。
-- Avalonia移行時の ModernWpfUI / Hardcodet.NotifyIcon.Wpf の代替選定。
+- ~~Avalonia移行時の ModernWpfUI / Hardcodet.NotifyIcon.Wpf の代替選定~~ **確定**。
+  ModernWpf は標準の Fluent テーマ + `StackPanel`、NotifyIcon は Avalonia 内蔵の
+  `TrayIcon` に置き換える (「Phase 9 の仕様」の対応表)。

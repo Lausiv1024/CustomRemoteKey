@@ -10,9 +10,8 @@
     <RootNamespace>CustomRemoteKey</RootNamespace>
     <AssemblyName>CustomRemoteKey</AssemblyName>
     <UseWPF>true</UseWPF>
-    <!-- Behaviours/InputHotKey.cs が System.Windows.Forms.Keys と KeysConverter を
-         使っているため有効化している。Phase 8 (Avalonia 移行) で外す。 -->
-    <UseWindowsForms>true</UseWindowsForms>
+    <!-- WinForms は外した (Phase 9a)。KeysConverter を 1 か所の表示に使う
+         ためだけに参照していたが、Native/VirtualKeys.cs に置き換えた。 -->
     <LangVersion>latest</LangVersion>
     <!-- 既存コードは using を明示しているので暗黙 using は無効のまま -->
     <ImplicitUsings>disable</ImplicitUsings>

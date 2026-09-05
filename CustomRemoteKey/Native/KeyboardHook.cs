@@ -6,8 +6,6 @@ using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using Windows.ApplicationModel.Activation;
 using Windows.ApplicationModel.VoiceCommands;
-using System.Windows.Forms;
-using System.Windows.Input;
 using System.Diagnostics;
 
 namespace CustomRemoteKey.Native

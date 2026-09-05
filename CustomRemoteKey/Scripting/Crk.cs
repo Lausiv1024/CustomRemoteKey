@@ -2,7 +2,6 @@ using CustomRemoteKey.Behaviours;
 using CustomRemoteKey.Native;
 using System;
 using System.Collections.Concurrent;
-using System.Collections.Generic;
 using System.Threading;
 
 namespace CustomRemoteKey.Scripting
@@ -60,7 +59,7 @@ namespace CustomRemoteKey.Scripting
         {
             ct.ThrowIfCancellationRequested();
 
-            var keys = ParseCombo(combo);
+            var keys = VirtualKeys.ParseCombo(combo);
             if (keys.Count == 0)
             {
                 Log("キーの指定が読めません: " + combo);
@@ -215,68 +214,5 @@ namespace CustomRemoteKey.Scripting
             sink?.Invoke(text);
         }
 
-        // ------------------------------------------------------------------
-        // "ctrl+shift+s" を仮想キーコードに直す
-        // ------------------------------------------------------------------
-
-        // KeysConverter (WinForms) は使わない。あれを持ち込むと Phase 9 の
-        // Avalonia 移行でこの層まで巻き込まれる (今は Views 側だけに閉じてある依存)。
-        static readonly Dictionary<string, int> Named = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
-        {
-            { "ctrl", 0xA2 }, { "control", 0xA2 },
-            { "shift", 0xA0 },
-            { "alt", 0xA4 }, { "menu", 0xA4 },
-            { "win", 0x5B }, { "windows", 0x5B }, { "meta", 0x5B },
-
-            { "enter", 0x0D }, { "return", 0x0D },
-            { "tab", 0x09 }, { "esc", 0x1B }, { "escape", 0x1B },
-            { "space", 0x20 }, { "back", 0x08 }, { "backspace", 0x08 },
-            { "delete", 0x2E }, { "del", 0x2E }, { "insert", 0x2D },
-            { "home", 0x24 }, { "end", 0x23 },
-            { "pageup", 0x21 }, { "pagedown", 0x22 },
-            { "left", 0x25 }, { "up", 0x26 }, { "right", 0x27 }, { "down", 0x28 },
-            { "printscreen", 0x2C }, { "capslock", 0x14 },
-        };
-
-        /// <summary>
-        /// 押す順に並んだ仮想キーコード。読めなければ空。
-        /// </summary>
-        static List<int> ParseCombo(string combo)
-        {
-            var result = new List<int>();
-            if (string.IsNullOrWhiteSpace(combo)) return result;
-
-            foreach (string raw in combo.Split('+'))
-            {
-                string part = raw.Trim();
-                if (part.Length == 0) continue;
-
-                int vk = ToVirtualKey(part);
-                if (vk == 0) return new List<int>();   // 1 つでも読めなければ全部捨てる
-                result.Add(vk);
-            }
-            return result;
-        }
-
-        static int ToVirtualKey(string part)
-        {
-            if (Named.TryGetValue(part, out int named)) return named;
-
-            // A〜Z / 0〜9 はそのまま仮想キーコードになる。
-            if (part.Length == 1)
-            {
-                char c = char.ToUpperInvariant(part[0]);
-                if (c >= 'A' && c <= 'Z') return c;
-                if (c >= '0' && c <= '9') return c;
-            }
-
-            // F1〜F24
-            if (part.Length >= 2 && (part[0] == 'F' || part[0] == 'f')
-                && int.TryParse(part.Substring(1), out int n)
-                && n >= 1 && n <= 24)
-                return 0x6F + n;
-
-            return 0;
-        }
     }
 }

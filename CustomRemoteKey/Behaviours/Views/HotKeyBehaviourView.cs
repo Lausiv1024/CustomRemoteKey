@@ -6,7 +6,8 @@ namespace CustomRemoteKey.Behaviours.Views
 {
     /// <summary>
     /// ホットキーの設定UI。キーの表示名の整形もここで行う
-    /// (System.Windows.Forms.KeysConverter に依存するため、データ層には置かない)。
+    /// (名前の表は <see cref="Native.VirtualKeys"/>。スクリプトの
+    ///  <c>crk.Key</c> と同じ表を引くので、呼び名が食い違わない)。
     /// </summary>
     public sealed class HotKeyBehaviourView : IBehaviourView
     {
@@ -102,8 +103,7 @@ namespace CustomRemoteKey.Behaviours.Views
 
             if (b.Key != 0)
             {
-                var converter = new System.Windows.Forms.KeysConverter();
-                text += converter.ConvertToString(b.Key);
+                text += Native.VirtualKeys.Name(b.Key);
             }
 
             return text.TrimEnd(' ', '+');
