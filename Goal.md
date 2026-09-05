@@ -1323,7 +1323,7 @@ BLE・Model・Behaviour のデータ層・Scripting はどれも触らずに済�
   BLE ペリフェラルの都合**で、UI の都合ではない。UI から WPF が消えれば
   「将来 BLE を差し替えれば TFM も外せる」形になる。
 - **Avalonia 12.1.2** (2026 年 9 月時点の安定版)。`RoslynPad.Editor.Avalonia`
-  5.0.0 が要求するのは 12.0.3 なので、上に寄せて 8c-2 で確かめる。
+  5.0.0 が要求するのは 12.0.3 なので、上に寄せる → **12.1.2 で動いた** (9c)。
 - **STA が要る。** `AudioEndpoint` の COM と `KeyboardHook` の Win32 フックは
   UI スレッドが STA でメッセージを回していることに依存している。
   Avalonia の `Main` には `[STAThread]` を付ける。
@@ -1334,7 +1334,7 @@ BLE・Model・Behaviour のデータ層・Scripting はどれも触らずに済�
   載せ替えの当日に触る量を減らすため、先に済ませる。
 - **9b — Avalonia に載せ替える**。
 - **9c — `RoslynPad.Editor.Avalonia` の検証** (「エディタの内蔵」の 4 項目)。
-  これが通れば 8c-2 に進む。
+  これが通れば 8c-2 に進む → **通った**(「エディタの検証」参照)。
 
 ## Avalonia 移行の下ごしらえ (Phase 9a) ✅ 完了
 
@@ -1472,6 +1472,104 @@ Avalonia の `TrayIcon` が持つのは `Clicked` だけ。
 設定側 (右の列) を `ScrollViewer` に入れた。WPF 版では入っておらず、
 スクリプトの設定 UI (高さ 200〜340 のテキストボックス + ボタン 6 個) を開くと
 600 の高さに収まらずはみ出していた。
+
+## エディタの検証 (Phase 9c) ✅ 完了 (**実機で確認**)
+
+`scratchpad/editorspike` に Avalonia 12.1.2 + `RoslynPad.Editor.Avalonia` 5.0.0 の
+試作を立てて、「エディタの内蔵」で挙げた 4 項目を実際に確かめた。
+**結論: 入れられる。ただし `crk` の補完だけは自分で手当てが要る。**
+
+### 1. 補完まで動くか → **動く**
+
+`crk.` で `Key` / `Log` / `Profile` / `Sleep` / `Text` / `Volume` が
+アイコンつきで出た。色分け・波線・行番号も出る。
+`RoslynPad.Editor.Avalonia` は `net8.0` 向けだが net10 でそのまま動く。
+
+立ち上がりは `RoslynHost` の生成が **約 500 ms**、エディタの初期化まで含めて
+**約 1.1〜1.6 秒**。生成はスレッドプールへ逃がせるので、
+**設定画面を開いた瞬間に固まらせない作りにはできる**。
+
+### 2. Roslyn の版のぶつかり → **実際に壊れた。直し方も分かった**
+
+RoslynPad 5.0.0 は Roslyn **5.3.0** を要求し、本体は **5.9.0**。
+NuGet は上に寄せるので `Common` / `CSharp` だけ 5.9.0 になり、
+`Features` / `Workspaces` は 5.3.0 のまま残る。復元は `NU1608` の警告だけで通るが、
+**起動した瞬間に落ちる**:
+
+```
+TypeLoadException: Method 'get_IsUnion' in type
+'Microsoft.CodeAnalysis.CodeGeneration.CodeGenerationArrayTypeSymbol'
+from assembly 'Microsoft.CodeAnalysis.Workspaces, Version=5.3.0.0'
+does not have an implementation.
+```
+
+Roslyn のパッケージは互いを `=` で固定している。混ぜてはいけない。
+
+**直し方**: `Microsoft.CodeAnalysis.CSharp.Features` と
+`Microsoft.CodeAnalysis.CSharp.Workspaces` を **5.9.0 で明示的に参照する**。
+これで全部 5.9.0 に揃い、警告も消え、動く
+(RoslynPad 側は 5.3.0 向けに作られているが 5.9.0 で動いた)。
+**本体の Scripting を 5.3.0 に下げる必要は無い。**
+
+### 3. 参照と globals を実行時と揃えられるか → **参照は揃う。globals は駄目**
+
+参照と `using` は `RoslynHostReferences.NamespaceDefault.With(assemblyReferences:, imports:)`
+にそのまま渡せる。**`ScriptHost.Options` と同じ内容を渡せば「補完に出るのに
+走らせるとエラー」は起きない。**
+
+**globals (`crk`) は口が無い。** 2 通り試して両方駄目だった:
+
+| 試したこと | 結果 |
+|---|---|
+| `ProjectInfo.HostObjectType` に `ScriptGlobals` を差す (`CreateProject` を override) | **無視される。** `crk` は未解決のまま |
+| `crk` を宣言するだけの見えない submission を先に足し、`AddRelatedDocument` で繋ぐ | `addProjectReference: false` → `Solution.AddAnalyzerReferences` で例外。`true` → 別プロジェクトになるので繋がらない |
+
+`RoslynHost.AddDocument` は `virtual` ではないので、差し込むには
+`IRoslynHost` を自前で実装して包む必要もあった (それ自体はできた)。
+
+**採る手**: **同じ文書の先頭に宣言の 1 行を置く。**
+`var crk = new Crk();` を 1 行目に置いた状態では
+2 行目の `crk.` が正しく補完された (確認済み)。
+つまり 8c-2 では「エディタに見せる本文 = 宣言 1 行 + ユーザーの本文」にし、
+**保存・診断の行番号・カーソル位置からその 1 行ぶんを差し引く**。
+行番号をずらさない工夫は 8c-1 で一度やっているので、同じ考え方で済む。
+
+### 4. 配布サイズ → **+19.3 MB / +32 ファイル**
+
+今の出力 (44 ファイル / 64.8 MB) に対して増えるぶん:
+
+| | |
+|---|---|
+| `Microsoft.CodeAnalysis.Features` | 5.7 MB |
+| `Microsoft.CodeAnalysis.Workspaces` | 4.3 MB |
+| `Microsoft.CodeAnalysis.CSharp.Features` | 2.4 MB |
+| `System.Reactive` | 1.4 MB |
+| `Microsoft.CodeAnalysis.LanguageServer.Protocol` | 1.2 MB |
+| `Microsoft.CodeAnalysis.CSharp.Workspaces` | 1.0 MB |
+| `AvaloniaEdit` | 0.6 MB |
+| その他 (Humanizer / VisualStudio.Threading / 各国語リソースなど) | 2.7 MB |
+
+Debug 出力での実測。各国語のリソース DLL を落とせばもう少し減る。
+
+### おまけで分かったこと
+
+**既定の配色は明るいテーマ前提。** `ClassificationHighlightColors` の
+`DefaultBrush` が黒なので、**黒地だと素の識別子が見えなくなる**
+(キーワードや型名だけ色が付いて浮いて見える)。
+`ClassificationHighlightColors` を継承して `DefaultBrush` を差し替えれば直る。
+本体は OS のテーマに追従するので、**明暗の両方を用意する必要がある**
+(`RoslynPad.Themes` が VS Code のテーマを読めるので、そちらでもよい)。
+
+### まとめ
+
+| 項目 | 判定 |
+|---|---|
+| 1. 補完が動くか | ✅ 動く |
+| 2. Roslyn の版 | ✅ Features/Workspaces を 5.9.0 で明示すれば解決 |
+| 3. 参照と globals | ⚠️ 参照は OK。**globals は宣言 1 行を足して差し引く** |
+| 4. サイズ | ⚠️ +19.3 MB |
+
+**8c-2 に進める。** 積み残しは「宣言 1 行ぶんの差し引き」と「明暗 2 つの配色」。
 
 ## プラグインの方針 (Phase 10)
 
@@ -2146,8 +2244,9 @@ Phase 5b の実機検証で **Camera.MAUI 1.5.1 では QR を読めない**こ�
   - **8c-1 — 暴走の打ち切り** ✅ 完了 (**実機で確認**)。ループの本体に
     打ち切りの確認を差し込むので、**`crk` を呼ばないループも止まる**
     (「暴走したスクリプトを止める」参照)。残る抜けは `goto` と無限再帰。
-  - **8c-2 — エディタの内蔵** 未着手。`RoslynPad.Editor` を採る方針
-    (「エディタの内蔵」参照)。**Phase 9 で動作を確かめてから入れる。**
+  - **8c-2 — エディタの内蔵** 未着手。`RoslynPad.Editor.Avalonia` で行けることを
+    9c で確かめた。積み残しは「`crk` の宣言 1 行を足して行番号を差し引く」ことと
+    「明暗 2 つの配色」、そして **+19.3 MB** を飲むかどうか。
 - **Phase 9 — Avalonia移行**
   BLEとロジックが安定してからUIを載せ替える (「Phase 9 の仕様」参照)。
   - **9a — 下ごしらえ** ✅ 完了。UI 以外から WPF/WinForms を抜いた
@@ -2155,8 +2254,8 @@ Phase 5b の実機検証で **Camera.MAUI 1.5.1 では QR を読めない**こ�
   - **9b — 載せ替え** ✅ 完了 (**実機で確認**)。UI 以外は 1 行も触っていない
     (「Avalonia への載せ替え」参照)。ModernWpf と Hardcodet.NotifyIcon.Wpf、
     使っていなかった Newtonsoft.Json も落ちた。
-  - **9c — `RoslynPad.Editor.Avalonia` の検証**
-    (「エディタの内蔵 (Phase 8c-2 で検討)」の 4 項目)。これが通れば 8c-2 へ。
+  - **9c — `RoslynPad.Editor.Avalonia` の検証** ✅ 完了 (**実機で確認**)。
+    4 項目とも答えが出た (「エディタの検証」参照)。**8c-2 に進める。**
 - **Phase 10 — プラグイン**
   他人が書いたものを足せるようにする (「プラグインの方針 (Phase 10)」参照)。
   **Avalonia の後でなければならない。**
