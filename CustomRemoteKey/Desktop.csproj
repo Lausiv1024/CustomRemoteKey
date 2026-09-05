@@ -20,6 +20,14 @@
     <AssemblyTitle>CustomRemoteKey</AssemblyTitle>
     <Copyright>Copyright ©  2023</Copyright>
     <Version>1.0.0</Version>
+
+    <!-- RoslynPad が Microsoft.VisualStudio.Threading のアナライザを連れてくる。
+         既存コードに 22 件の作法指摘が出るが、中身を見た限り実害のあるものは
+         無く、指摘の多くは**このコードが意図してそうしている**ところ
+         (押下から待たずに投げる async void など) を咎めている。
+         入れた覚えのないアナライザで警告 0 の状態を崩すと、本物の警告が
+         埋もれる。必要になったら個別に外して読むこと。 -->
+    <NoWarn>$(NoWarn);VSTHRD001;VSTHRD002;VSTHRD003;VSTHRD010;VSTHRD100;VSTHRD101;VSTHRD103;VSTHRD110;VSTHRD111;VSTHRD200</NoWarn>
     <!-- Avalonia は自前の Program.Main から起動する (Phase 9b)。 -->
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
@@ -33,6 +41,16 @@
     <PackageReference Include="Avalonia.Desktop" Version="12.1.2" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.2" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="5.9.0" />
+
+    <!-- コードエディタ (Phase 8c-2)。**Features / Workspaces を明示的に 5.9.0 で
+         入れているのは飾りではない。** RoslynPad 5.0.0 は Roslyn 5.3.0 を要求する
+         ので、放っておくと Common / CSharp だけ 5.9.0 になって残りが 5.3.0 のまま
+         残り、起動した瞬間に TypeLoadException で落ちる (Goal.md「エディタの検証」)。
+         Roslyn のパッケージは互いを = で固定しているので、混ぜてはいけない。 -->
+    <PackageReference Include="RoslynPad.Editor.Avalonia" Version="5.0.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Features" Version="5.9.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.9.0" />
+
     <PackageReference Include="QRCoder" Version="1.4.3" />
   </ItemGroup>
 

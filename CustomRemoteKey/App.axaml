@@ -7,5 +7,7 @@
        Avalonia の Fluent は標準添付なのでパッケージが 1 つ減る。 -->
   <Application.Styles>
     <FluentTheme />
+    <!-- コードエディタ (Phase 8c-2)。これが無いとエディタが素のまま描かれる -->
+    <StyleInclude Source="avares://AvaloniaEdit/Themes/Fluent/AvaloniaEdit.xaml"/>
   </Application.Styles>
 </Application>

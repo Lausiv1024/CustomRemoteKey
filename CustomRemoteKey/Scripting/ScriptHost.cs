@@ -70,34 +70,57 @@ namespace CustomRemoteKey.Scripting
         public static IScriptHost Host { get; set; }
 
         /// <summary>
-        /// 既定の using と参照。
+        /// スクリプトから見えるアセンブリ。
         ///
+        /// 本体のアセンブリも入れてある。globals の型を解決するために要り、
+        /// ついでにスクリプトから <c>CustomRemoteKey.*</c> を直に触れる。
+        /// **サンドボックスは無い**という前提と矛盾しない (Goal.md 参照)。
+        ///
+        /// <b>エディタの補完もこれを引く</b> (<see cref="ScriptEditorHost"/>)。
+        /// 片方だけ足すと**「補完に出るのに走らせるとエラー」**になるので、
+        /// 1 か所に置いてある。
+        /// </summary>
+        internal static readonly System.Reflection.Assembly[] ReferencedAssemblies =
+        {
+            typeof(object).Assembly,
+            typeof(Enumerable).Assembly,
+            typeof(System.Net.Http.HttpClient).Assembly,
+            typeof(System.Diagnostics.Process).Assembly,
+            typeof(System.Text.Json.JsonSerializer).Assembly,
+            typeof(ScriptHost).Assembly,
+
+            // **System.Runtime を忘れない。**
+            // typeof(object).Assembly は System.Private.CoreLib であって、
+            // System.Linq.dll などが名乗っている参照先は System.Runtime。
+            // これが無いと、実行時は Roslyn の既定の参照に助けられて通るのに、
+            // **エディタ側だけ Enumerable が解決できない**
+            // (8c-2 で実際に踏んだ。List<T> は通るのに .Where() だけ波線が出る)。
+            // 型を持たない facade なので typeof では引けず、名前で読む。
+            System.Reflection.Assembly.Load(new System.Reflection.AssemblyName("System.Runtime")),
+        };
+
+        /// <summary>既定の using。理由は <see cref="ReferencedAssemblies"/> と同じ。</summary>
+        internal static readonly string[] Imports =
+        {
+            "System",
+            "System.Collections.Generic",
+            "System.Linq",
+            "System.Text",
+            "System.IO",
+            "System.Threading",
+            "System.Threading.Tasks",
+            "System.Text.Json",
+            "CustomRemoteKey.Scripting",
+        };
+
+        /// <summary>
         /// <c>AddReferences</c> であって <c>WithReferences</c> ではない。
         /// 後者だと Roslyn が既定で入れる実行環境のアセンブリまで消えて、
         /// <c>int</c> すら解決できなくなる。
-        ///
-        /// 本体のアセンブリも参照に入れてある。globals の型を解決するために要り、
-        /// ついでにスクリプトから <c>CustomRemoteKey.*</c> を直に触れる。
-        /// **サンドボックスは無い**という前提と矛盾しない (Goal.md 参照)。
         /// </summary>
         static readonly ScriptOptions Options = ScriptOptions.Default
-            .AddReferences(
-                typeof(object).Assembly,
-                typeof(Enumerable).Assembly,
-                typeof(System.Net.Http.HttpClient).Assembly,
-                typeof(System.Diagnostics.Process).Assembly,
-                typeof(System.Text.Json.JsonSerializer).Assembly,
-                typeof(ScriptHost).Assembly)
-            .AddImports(
-                "System",
-                "System.Collections.Generic",
-                "System.Linq",
-                "System.Text",
-                "System.IO",
-                "System.Threading",
-                "System.Threading.Tasks",
-                "System.Text.Json",
-                "CustomRemoteKey.Scripting");
+            .AddReferences(ReferencedAssemblies)
+            .AddImports(Imports);
 
         /// <summary>
         /// コンパイルまで行き着かなかったとき (ファイルが読めないなど) の結果。

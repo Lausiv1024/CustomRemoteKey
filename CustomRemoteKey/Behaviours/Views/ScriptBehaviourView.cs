@@ -1,9 +1,12 @@
 using Avalonia.Controls;
-using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using CustomRemoteKey.Scripting;
 using CustomRemoteKey.Ui;
+using Microsoft.CodeAnalysis;
+using RoslynPad.Editor;
+using RoslynPad.Roslyn;
 using System;
 using System.IO;
 using System.Threading.Tasks;
@@ -11,11 +14,15 @@ using System.Threading.Tasks;
 namespace CustomRemoteKey.Behaviours.Views
 {
     /// <summary>
-    /// スクリプトの設定UI (Phase 8)。
+    /// スクリプトの設定UI (Phase 8、8c-2 でエディタを内蔵)。
     ///
-    /// **コードエディタはまだ入れていない。** 素の複数行テキストボックスなので、
-    /// 補完も色分けも無い。本格的に書くなら「ファイルにする」で外に出して
-    /// VS Code などで書く方が早い (Goal.md「エディタの内蔵 (Phase 8c-2 で検討)」)。
+    /// <para>本文の入力は <see cref="RoslynCodeEditor"/>。補完・色分け・波線が出る。
+    /// 土台の用意に 0.5 秒ほどかかるので**エディタを最初に開いたときに**作り、
+    /// それまでは素のテキストエディタとして打てる (待たせない)。</para>
+    ///
+    /// <para><b>今は <c>crk</c> だけ「存在しません」と波線が出る。</b>
+    /// 補完の土台に globals を教える口が RoslynPad に無いため
+    /// (Goal.md「エディタの検証」)。<b>走らせる方は問題なく動く。</b></para>
     ///
     /// 「試しに実行」は必須。**コンパイルエラーをその場に出す。**
     /// 保存してスマホを取って押しに行って初めて気づくのでは遅い。
@@ -24,16 +31,24 @@ namespace CustomRemoteKey.Behaviours.Views
     {
         readonly ScriptBehaviour behaviour;
 
-        readonly TextBox source = new TextBox
+        readonly RoslynCodeEditor source = new RoslynCodeEditor
         {
-            AcceptsReturn = true,
-            AcceptsTab = true,
             MinHeight = 200,
             MaxHeight = 340,
             // Avalonia の FontFamily は Parse で代替候補を並べられる。
             FontFamily = FontFamily.Parse("Consolas, Courier New"),
-            TextWrapping = TextWrapping.NoWrap,
+            FontSize = 14,
+            ShowLineNumbers = true,
+            IsBraceCompletionEnabled = true,
         };
+
+        /// <summary>
+        /// エディタが持っている文書。**設定画面を閉じるときに手放す。**
+        /// ボタンを選び直すたびにこの View は作り直されるので、
+        /// 放っておくと Roslyn のワークスペースに文書が溜まる。
+        /// </summary>
+        DocumentId documentId;
+        IRoslynHost documentHost;
 
         readonly TextBlock sourceHint = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.7 };
 
@@ -62,11 +77,6 @@ namespace CustomRemoteKey.Behaviours.Views
         public ScriptBehaviourView(ScriptBehaviour behaviour)
         {
             this.behaviour = behaviour;
-
-            // Avalonia の TextBox にスクロールバーのプロパティは無い。
-            // 中の ScrollViewer に添付プロパティで指示する。
-            ScrollViewer.SetVerticalScrollBarVisibility(source, ScrollBarVisibility.Auto);
-            ScrollViewer.SetHorizontalScrollBarVisibility(source, ScrollBarVisibility.Auto);
 
             source.TextChanged += (s, e) =>
             {
@@ -117,9 +127,60 @@ namespace CustomRemoteKey.Behaviours.Views
 
             // ファイルが外で保存されたら、表示も合わせる。
             behaviour.Reloaded += OnReloaded;
-            source.Unloaded += (s, e) => behaviour.Reloaded -= OnReloaded;
+            source.Unloaded += (s, e) =>
+            {
+                behaviour.Reloaded -= OnReloaded;
+                CloseDocument();
+            };
 
             UpdateMode();
+        }
+
+        // ------------------------------------------------------------------
+        // エディタの土台 (Phase 8c-2)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 補完と色分けを繋ぐ。**待たせない。**
+        /// 土台ができるまでの間も素のテキストエディタとして打てる。
+        /// </summary>
+        async Task SetUpEditorAsync()
+        {
+            try
+            {
+                var host = await ScriptEditorHost.GetAsync();
+                var colors = await ScriptEditorHost.ColorsAsync(
+                    Avalonia.Application.Current.ActualThemeVariant);
+
+                // 待っている間に別のボタンへ移られていたら、もう繋がない。
+                if (source.Parent == null || documentId != null) return;
+
+                // **本文は空で始める。** InitializeAsync に文字列を渡すと
+                // 今ある中身に**追記**される (置き換えではない)。既に流し込んだ
+                // 後に渡すと同じ内容が 2 つ並ぶ (実機で踏んだ)。
+                // 中身を入れるのは ShowSource の役目に一本化する。
+                documentId = await source.InitializeAsync(host, colors,
+                    Model.ConfigStore.DirectoryPath, "", SourceCodeKind.Script);
+                documentHost = host;
+
+                ShowSource();
+            }
+            catch (Exception ex)
+            {
+                // 補完が無くても打てる。エディタごと使えなくする理由はない。
+                Console.WriteLine("エディタの補完を用意できませんでした: {0}", ex.Message);
+            }
+        }
+
+        void CloseDocument()
+        {
+            if (documentId == null || documentHost == null) return;
+
+            try { documentHost.CloseDocument(documentId); }
+            catch (Exception ex) { Console.WriteLine("エディタの文書を閉じられません: {0}", ex.Message); }
+
+            documentId = null;
+            documentHost = null;
         }
 
         public void Build(StackPanel parent)
@@ -137,8 +198,19 @@ namespace CustomRemoteKey.Behaviours.Views
                 TextWrapping = TextWrapping.Wrap,
                 Opacity = 0.7,
             });
+            parent.Children.Add(new TextBlock
+            {
+                // 出ることが分かっていれば戸惑わない。黙って波線を出す方が悪い。
+                Text = "※ crk にだけ「存在しません」と波線が出るが、走らせる方は動く"
+                     + " (補完の土台に crk を教える手立てが今は無い)。",
+                TextWrapping = TextWrapping.Wrap,
+                Opacity = 0.7,
+            });
             parent.Children.Add(sourceHint);
             parent.Children.Add(source);
+
+            // 木に入ってから繋ぐ。待たない。
+            _ = SetUpEditorAsync();
 
             parent.Children.Add(new TextBlock
             {
@@ -197,9 +269,19 @@ namespace CustomRemoteKey.Behaviours.Views
             string error;
             string text = behaviour.ReadSource(out error);
 
+            // **読み取り専用のまま流し込むと入らない。** 外部ファイルのときは
+            // UpdateMode が先に IsReadOnly を立てているので、ここで一時的に外す
+            // (実機で踏んだ。ファイルを指定するとエディタが空になった)。
+            bool wasReadOnly = source.IsReadOnly;
+
             suppressWrite = true;
+            source.IsReadOnly = false;
             try { source.Text = text ?? ""; }
-            finally { suppressWrite = false; }
+            finally
+            {
+                source.IsReadOnly = wasReadOnly;
+                suppressWrite = false;
+            }
 
             if (error != null) output.Text = error;
         }
