@@ -4,9 +4,11 @@ using QRCoder;
 using System;
 using System.IO;
 using System.Security.Cryptography;
-using System.Windows;
-using System.Windows.Input;
-using System.Windows.Media.Imaging;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
 
 namespace CustomRemoteKey
 {
@@ -49,7 +51,7 @@ namespace CustomRemoteKey
             {
                 Guide.Text = "BLE サーバが起動していないため、ペアリングできません。\n"
                            + "Bluetooth をオンにしてアプリを起動し直してください。";
-                QrPanel.Visibility = Visibility.Collapsed;
+                QrPanel.IsVisible = false;
                 return;
             }
 
@@ -100,7 +102,7 @@ namespace CustomRemoteKey
 
             // デバイスIDはここで採番してスマホに返す。以降スマホはこの ID を名乗る。
             var deviceId = Guid.NewGuid();
-            Dispatcher.Invoke(() => ShowConfirmCode(pairingKey, deviceId, deviceName));
+            Dispatcher.UIThread.Invoke(() => ShowConfirmCode(pairingKey, deviceId, deviceName));
             return PairingResult.Accept(deviceId);
         }
 
@@ -117,8 +119,8 @@ namespace CustomRemoteKey
 
             Guide.Text = "スマホに表示されている6桁のコードと見比べてください。\n"
                        + "一致していなければ登録せず、やり直してください。";
-            QrPanel.Visibility = Visibility.Collapsed;
-            ConfirmPanel.Visibility = Visibility.Visible;
+            QrPanel.IsVisible = false;
+            ConfirmPanel.IsVisible = true;
 
             Activate();
             DeviceNameBox.Focus();
@@ -147,8 +149,8 @@ namespace CustomRemoteKey
         {
             Cleanup();
 
-            ConfirmPanel.Visibility = Visibility.Collapsed;
-            QrPanel.Visibility = Visibility.Visible;
+            ConfirmPanel.IsVisible = false;
+            QrPanel.IsVisible = true;
             Guide.Text = "スマホの「設定 > PCの追加」からこの QR を読み取ってください。";
 
             StartPairing();
@@ -172,20 +174,18 @@ namespace CustomRemoteKey
         /// <summary>
         /// QR を描く。System.Drawing に依存しない PngByteQRCode を使う。
         /// </summary>
-        static BitmapImage RenderQr(string payload)
+        static Bitmap RenderQr(string payload)
         {
             using (var generator = new QRCodeGenerator())
             using (var data = generator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.M))
             {
                 byte[] png = new PngByteQRCode(data).GetGraphic(8);
 
-                var image = new BitmapImage();
-                image.BeginInit();
-                image.StreamSource = new MemoryStream(png);
-                image.CacheOption = BitmapCacheOption.OnLoad;
-                image.EndInit();
-                image.Freeze();
-                return image;
+                // Avalonia の Bitmap は渡したストリームをその場で読み切るので、
+                // using で閉じてよい (WPF の BitmapImage と違って
+                // CacheOption や Freeze の作法は要らない)。
+                using (var stream = new MemoryStream(png))
+                    return new Bitmap(stream);
             }
         }
 

@@ -1,7 +1,7 @@
-using Microsoft.Win32;
-using ModernWpf.Controls;
-using System.Windows;
-using System.Windows.Controls;
+using Avalonia.Controls;
+using Avalonia.Media;
+using CustomRemoteKey.Ui;
+using System.Threading.Tasks;
 
 namespace CustomRemoteKey.Behaviours.Views
 {
@@ -48,14 +48,14 @@ namespace CustomRemoteKey.Behaviours.Views
             };
 
             browseButton.Content = "参照...";
-            browseButton.Click += (s, e) => Browse();
+            browseButton.Click += (s, e) => _ = Browse();
 
             testButton.Content = "試しに開く";
             testButton.Click += (s, e) =>
                 result.Text = behaviour.Launch() ? "開きました。" : "開けませんでした。";
         }
 
-        public void Build(SimpleStackPanel parent)
+        public void Build(StackPanel parent)
         {
             parent.Children.Add(new TextBlock { Text = "開くもの (exe / 文書 / フォルダ / URL)" });
             parent.Children.Add(target);
@@ -71,18 +71,15 @@ namespace CustomRemoteKey.Behaviours.Views
             parent.Children.Add(result);
         }
 
-        void Browse()
+        // Avalonia のファイル選択は非同期 (Phase 9b)。
+        async Task Browse()
         {
-            var dialog = new OpenFileDialog
-            {
-                Title = "開くものを選択",
-                Filter = "実行ファイル (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd"
-                         + "|すべてのファイル (*.*)|*.*",
-            };
-            if (dialog.ShowDialog() != true) return;
+            string picked = await FilePicker.OpenAsync("開くものを選択",
+                FilePicker.Executables, FilePicker.Any);
+            if (picked == null) return;
 
             // TextChanged が拾って behaviour と MarkConfigDirty まで面倒を見る。
-            target.Text = dialog.FileName;
+            target.Text = picked;
         }
     }
 }

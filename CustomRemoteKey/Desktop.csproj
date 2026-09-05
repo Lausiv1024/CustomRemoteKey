@@ -4,14 +4,14 @@
     <OutputType>WinExe</OutputType>
     <!-- WinRT の Windows.Devices.Bluetooth (Phase 2 で使う GattServiceProvider) を
          参照するため、Windows SDK 付きの TFM を指定する。
-         これにより旧来の Microsoft.Windows.SDK.Contracts パッケージは不要になる。 -->
+
+         **Avalonia にしても TFM は Windows のまま。** UI の都合ではなく、
+         BLE ペリフェラルが WinRT でしか書けないため (Goal.md「Phase 9 の仕様」)。
+         UI から WPF が消えたので、BLE を差し替えれば TFM も外せる形にはなった。 -->
     <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <RootNamespace>CustomRemoteKey</RootNamespace>
     <AssemblyName>CustomRemoteKey</AssemblyName>
-    <UseWPF>true</UseWPF>
-    <!-- WinForms は外した (Phase 9a)。KeysConverter を 1 か所の表示に使う
-         ためだけに参照していたが、Native/VirtualKeys.cs に置き換えた。 -->
     <LangVersion>latest</LangVersion>
     <!-- 既存コードは using を明示しているので暗黙 using は無効のまま -->
     <ImplicitUsings>disable</ImplicitUsings>
@@ -20,17 +20,19 @@
     <AssemblyTitle>CustomRemoteKey</AssemblyTitle>
     <Copyright>Copyright ©  2023</Copyright>
     <Version>1.0.0</Version>
+    <!-- Avalonia は自前の Program.Main から起動する (Phase 9b)。 -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 
   <ItemGroup>
-    <Resource Include="Resources\DebugTBI.ico" />
+    <AvaloniaResource Include="Resources\**" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Hardcodet.NotifyIcon.Wpf" Version="2.0.1" />
+    <PackageReference Include="Avalonia" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.2" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="5.9.0" />
-    <PackageReference Include="ModernWpfUI" Version="0.9.6" />
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="QRCoder" Version="1.4.3" />
   </ItemGroup>
 

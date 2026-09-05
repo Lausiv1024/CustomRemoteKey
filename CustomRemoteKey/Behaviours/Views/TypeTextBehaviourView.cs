@@ -1,6 +1,6 @@
-using ModernWpf.Controls;
-using System.Windows;
-using System.Windows.Controls;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
 
 namespace CustomRemoteKey.Behaviours.Views
 {
@@ -20,7 +20,6 @@ namespace CustomRemoteKey.Behaviours.Views
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
             MinHeight = 80,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         };
 
         public TypeTextBehaviourView(TypeTextBehaviour behaviour)
@@ -35,7 +34,7 @@ namespace CustomRemoteKey.Behaviours.Views
             };
         }
 
-        public void Build(SimpleStackPanel parent)
+        public void Build(StackPanel parent)
         {
             parent.Children.Add(new TextBlock { Text = "入力する文字列 (改行は Enter として送る)" });
             parent.Children.Add(text);

@@ -1,4 +1,4 @@
-﻿using CustomRemoteKey.Behaviours;
+using CustomRemoteKey.Behaviours;
 using CustomRemoteKey.Behaviours.Views;
 using CustomRemoteKey.Ble;
 using CustomRemoteKey.Model;
@@ -8,10 +8,14 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Threading;
+using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Threading;
+using CustomRemoteKey.Ui;
 
 namespace CustomRemoteKey
 {
@@ -138,6 +142,12 @@ namespace CustomRemoteKey
                 {
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                     VerticalAlignment = VerticalAlignment.Stretch,
+
+                    // **Avalonia は中身を中央に置かない。** WPF の Button は
+                    // 既定で中央だったので、指定しないとラベルが左上に寄る。
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                    VerticalContentAlignment = VerticalAlignment.Center,
+
                     Margin = new Thickness(10),
                     Tag = id,
                 };
@@ -169,13 +179,15 @@ namespace CustomRemoteKey
                 SelectDevice.Click += (s, e) =>
                 {
                     BuildDeviceMenu();
-                    SelectDevice.ContextMenu.IsOpen = true;
+                    // Avalonia の ContextMenu に IsOpen は無い。開くのは Open()。
+                    SelectDevice.ContextMenu.Open(SelectDevice);
                 };
             }
             SelectDevice.ContextMenu.Items.Clear();
 
             var add = new MenuItem { Header = "デバイスの追加" };
-            add.Click += (s, e) => new AddDevice { Owner = this }.ShowDialog();
+            // Avalonia の ShowDialog は非同期。閉じるのを待つ必要は無いので投げっぱなし。
+            add.Click += (s, e) => _ = new AddDevice().ShowDialog(this);
             SelectDevice.ContextMenu.Items.Add(add);
             SelectDevice.ContextMenu.Items.Add(new Separator());
 
@@ -189,7 +201,7 @@ namespace CustomRemoteKey
             {
                 var target = device;
                 var entry = new MenuItem { Header = device.Name };
-                entry.Click += (s, e) => RemoveDevice(target);
+                entry.Click += (s, e) => _ = RemoveDevice(target);
                 remove.Items.Add(entry);
             }
             SelectDevice.ContextMenu.Items.Add(remove);
@@ -200,7 +212,8 @@ namespace CustomRemoteKey
             var item = new MenuItem
             {
                 Header = device.Name,
-                IsCheckable = true,
+                // WPF の IsCheckable に当たるのが ToggleType。
+                ToggleType = MenuItemToggleType.CheckBox,
                 IsChecked = device == currentDevice,
             };
             item.Click += (s, e) => SwitchDevice(device);
@@ -211,16 +224,20 @@ namespace CustomRemoteKey
         /// ペアリング済みデバイスの登録を消す。
         /// 割り当てたボタンの設定ごと消えるので、必ず確認を取る。
         /// </summary>
-        void RemoveDevice(DeviceConfig device)
+        async Task RemoveDevice(DeviceConfig device)
         {
-            var answer = MessageBox.Show(
+            // Phase 9b: Avalonia に MessageBox は無いので自前のダイアログ。
+            // **待っている間も UI は動く**ので、待った後の状態を前提にしない。
+            bool ok = await ConfirmDialog.ShowAsync(this, "登録の削除",
                 string.Format(
                     "「{0}」の登録を削除します。\n\n"
                     + "このデバイスに割り当てたボタンの設定も一緒に消えます。\n"
                     + "もう一度使うには、スマホ側からペアリングし直す必要があります。",
-                    device.Name),
-                "登録の削除", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
-            if (answer != MessageBoxResult.OK) return;
+                    device.Name));
+            if (!ok) return;
+
+            // 待っている間に他の経路で消えていたら、もう何もしない。
+            if (!config.Devices.Contains(device)) return;
 
             config.Devices.Remove(device);
 
@@ -250,7 +267,7 @@ namespace CustomRemoteKey
         /// </summary>
         byte[] ResolvePairingKey(Guid deviceId)
         {
-            return Dispatcher.Invoke(() =>
+            return Dispatcher.UIThread.Invoke(() =>
             {
                 var device = FindDevice(deviceId);
                 if (device == null || string.IsNullOrEmpty(device.PairingKey)) return null;
@@ -603,14 +620,16 @@ namespace CustomRemoteKey
         }
 
         Button GetControlButton(int buttonId) =>
-            Buttons.Children.Cast<Button>().FirstOrDefault(b => (int)b.Tag == buttonId);
+            Buttons.Children.OfType<Button>().FirstOrDefault(b => (int)b.Tag == buttonId);
 
         void ControlButton_Click(object sender, RoutedEventArgs e)
         {
             var button = (Button)sender;
+            // Avalonia は Style を差し替えるのではなくクラスで着せ替える。
+            // Fluent の "accent" が WPF の AccentButtonStyle に当たる。
             foreach (Button b in Buttons.Children)
-                b.ClearValue(StyleProperty);
-            button.Style = (Style)FindResource("AccentButtonStyle");
+                b.Classes.Remove("accent");
+            button.Classes.Add("accent");
 
             selectedButtonId = (int)button.Tag;
 
@@ -827,13 +846,13 @@ namespace CustomRemoteKey
             // セッション確立 (Phase 5c) はこれが無いと一切成立しない。
             // 成立しなければ Control も通らないので、必ず StartAsync より先に渡す。
             ble.SetPairingKeyResolver(ResolvePairingKey);
-            ble.SessionEstablished += (s, deviceId) => Dispatcher.Invoke(() =>
+            ble.SessionEstablished += (s, deviceId) => Dispatcher.UIThread.Invoke(() =>
             {
                 var device = FindDevice(deviceId);
                 Console.WriteLine("[BLE] 認証済みの接続: {0}", device?.Name ?? deviceId.ToString());
             });
-            ble.ButtonEvent += (s, e) => Dispatcher.Invoke(() => HandleButton(e));
-            ble.ProfileChangeRequested += (s, e) => Dispatcher.Invoke(() => HandleProfileChange(e));
+            ble.ButtonEvent += (s, e) => Dispatcher.UIThread.Invoke(() => HandleButton(e));
+            ble.ProfileChangeRequested += (s, e) => Dispatcher.UIThread.Invoke(() => HandleProfileChange(e));
             // レイアウトはスマホからの明示的な要求にだけ応える。
             // 購読の検知 (ClientSubscribed) では送らない。Phase 5c より前は
             // 取りこぼし対策として両方で送っていたが、購読は認証の前に済むので、
@@ -841,7 +860,7 @@ namespace CustomRemoteKey
             // 認証を通らないと届かない。接続のたびの二重送信もこれで無くなる。
             // Phase 6d: 要求してきたデバイスの設定を、そのデバイスにだけ返す。
             ble.LayoutRequested += (s, deviceId) => SendLayout(deviceId);
-            ble.SliderEvent += (s, e) => Dispatcher.Invoke(() => HandleSlider(e));
+            ble.SliderEvent += (s, e) => Dispatcher.UIThread.Invoke(() => HandleSlider(e));
 
             stuckKeyWatchdog = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             stuckKeyWatchdog.Tick += StuckKeyWatchdog_Tick;
@@ -905,7 +924,7 @@ namespace CustomRemoteKey
         {
             // 設定は UI スレッドで編集されるので、フレームの組み立てだけそちらで行い、
             // 送信は BLE のスレッドで続ける。
-            var frames = Dispatcher.Invoke(() => BuildLayoutFrames(target, onlyProfile));
+            var frames = Dispatcher.UIThread.Invoke(() => BuildLayoutFrames(target, onlyProfile));
             _ = SendLayoutAsync(frames, target);
         }
 
@@ -1309,7 +1328,7 @@ namespace CustomRemoteKey
         public void SwitchPhoneProfile(Guid deviceId, int profile)
         {
             // スクリプトは UI スレッドの外を走っている。
-            Dispatcher.Invoke(() =>
+            Dispatcher.UIThread.Invoke(() =>
             {
                 var device = FindDevice(deviceId);
                 if (device == null) return;
@@ -1330,23 +1349,43 @@ namespace CustomRemoteKey
         /// COM が絡む処理を UI スレッドで走らせる (<c>crk.Volume</c> のため)。
         /// AudioEndpoint は「呼び出しは UI スレッドから」という前提で書いてある。
         /// </summary>
-        public T OnUiThread<T>(Func<T> func) => Dispatcher.Invoke(func);
+        public T OnUiThread<T>(Func<T> func) => Dispatcher.UIThread.Invoke(func);
 
         // ------------------------------------------------------------------
         // ウィンドウ
         // ------------------------------------------------------------------
 
-        private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        /// <summary>
+        /// 終了処理に入ったか。<b>これが無いと堂々巡りになる。</b>
+        ///
+        /// Avalonia の <c>Shutdown()</c> はウィンドウを閉じにいくので
+        /// <c>Closing</c> がもう一度上がる。そこで <c>Cancel</c> して
+        /// また <see cref="ShutdownApp"/> を呼ぶと、
+        /// 終了できないまま設定の保存だけを回し続ける
+        /// (実測: 閉じるボタン 1 回で 2244 回保存した)。
+        /// </summary>
+        bool shuttingDown;
+
+        private void Window_Closing(object sender, WindowClosingEventArgs e)
         {
+            // 自分の終了処理から閉じられたときは素通しする。
+            if (shuttingDown) return;
+
             e.Cancel = true;
             this.Hide();
 #if DEBUG
-            Close_Click(null, null);
+            ShutdownApp();
 #endif
         }
 
-        private void Close_Click(object sender, RoutedEventArgs e)
+        /// <summary>
+        /// 後始末をして本当に終了する。トレイの「閉じる」から呼ばれる。
+        /// </summary>
+        internal void ShutdownApp()
         {
+            if (shuttingDown) return;
+            shuttingDown = true;
+
             saveDebounce?.Stop();
             SaveConfig();
             ConfigStore.ClearRunningMarker();
@@ -1356,9 +1395,11 @@ namespace CustomRemoteKey
             ReleaseAllPressed();
             ble.Stop();
             hook.Unhook();
-            Application.Current.Shutdown();
-        }
 
-        private void TaskbarIcon_TrayMouseDoubleClick(object sender, RoutedEventArgs e) => Show();
+            // Avalonia の終了はライフタイム越し。Application に Shutdown は無い。
+            var desktop = Avalonia.Application.Current?.ApplicationLifetime
+                as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
+            desktop?.Shutdown();
+        }
     }
 }

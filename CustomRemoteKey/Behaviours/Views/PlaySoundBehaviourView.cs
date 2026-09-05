@@ -1,8 +1,9 @@
-using Microsoft.Win32;
-using ModernWpf.Controls;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using CustomRemoteKey.Ui;
 using System.IO;
-using System.Windows;
-using System.Windows.Controls;
+using System.Threading.Tasks;
 
 namespace CustomRemoteKey.Behaviours.Views
 {
@@ -27,7 +28,7 @@ namespace CustomRemoteKey.Behaviours.Views
             this.behaviour = behaviour;
 
             selectButton.Content = "音声ファイルを選択";
-            selectButton.Click += (s, e) => SelectFile();
+            selectButton.Click += (s, e) => _ = SelectFile();
 
             volumeSlider.Value = behaviour.Volume;
             volumeSlider.ValueChanged += (s, e) =>
@@ -53,14 +54,14 @@ namespace CustomRemoteKey.Behaviours.Views
             UpdateVolumeLabel();
         }
 
-        public void Build(SimpleStackPanel parent)
+        public void Build(StackPanel parent)
         {
             parent.Children.Add(selectButton);
             parent.Children.Add(filePath);
             parent.Children.Add(volumeLabel);
             parent.Children.Add(volumeSlider);
 
-            var buttons = new SimpleStackPanel
+            var buttons = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 8,
@@ -70,21 +71,14 @@ namespace CustomRemoteKey.Behaviours.Views
             parent.Children.Add(buttons);
         }
 
-        void SelectFile()
+        async Task SelectFile()
         {
-            var dialog = new OpenFileDialog
-            {
-                Title = "音声ファイルを選択",
+            // Phase 7 で WinRT の MediaPlayer に載せ替えたので、WAV 以外も鳴る。
+            string picked = await FilePicker.OpenAsync("音声ファイルを選択",
+                FilePicker.Audio, FilePicker.Any);
+            if (picked == null) return;
 
-                // Phase 7 で WinRT の MediaPlayer に載せ替えたので、
-                // WAV 以外も鳴る。
-                Filter = "音声ファイル (*.mp3;*.wav;*.wma;*.m4a;*.aac;*.flac)"
-                         + "|*.mp3;*.wav;*.wma;*.m4a;*.aac;*.flac"
-                         + "|すべてのファイル (*.*)|*.*",
-            };
-            if (dialog.ShowDialog() != true) return;
-
-            behaviour.AudioFilePath = dialog.FileName;
+            behaviour.AudioFilePath = picked;
             UpdateFilePath();
             MainWindow.Instance?.MarkConfigDirty();
         }

@@ -1368,6 +1368,111 @@ BLE・Model・Behaviour のデータ層・Scripting はどれも触らずに済�
 | 37 | アプリで実際の表示を見る | `Control + V` / `Win + Shift + S` / `Backspace` / `.` |
 | 38 | 出力に WinForms が残っていないか | `System.Windows.Forms.dll` なし |
 
+## Avalonia への載せ替え (Phase 9b) ✅ 完了 (**実機で確認**)
+
+### 触った量
+
+**Phase 4 の分離が効いて、UI 以外は 1 行も触っていない。**
+`Ble/` `Model/` `Scripting/` `Native/` と Behaviour のデータ層はそのまま動いた。
+
+`IBehaviourView` に書いてあった「UI への依存はこの層だけに閉じ込める。
+移行ではこの実装だけを差し替える」がそのとおりになった。
+
+### パッケージ
+
+| | 前 | 後 |
+|---|---|---|
+| UI | WPF + `ModernWpfUI` 0.9.6 | `Avalonia` 12.1.2 + `Avalonia.Desktop` + `Avalonia.Themes.Fluent` |
+| トレイ | `Hardcodet.NotifyIcon.Wpf` 2.0.1 | Avalonia 内蔵の `TrayIcon` |
+| その他 | `Newtonsoft.Json` 13.0.3 | **削除** (使っていなかった。中身は `System.Text.Json`) |
+
+### 書き換えたところ
+
+| WPF | Avalonia |
+|---|---|
+| `Dispatcher.Invoke` | `Dispatcher.UIThread.Invoke` |
+| `Visibility.Collapsed/Visible` | `IsVisible = false/true` |
+| `Checked` + `Unchecked` | `IsCheckedChanged` (1 本) |
+| `MessageBox.Show` | 自前の `Ui/ConfirmDialog` (**async になる**) |
+| `OpenFileDialog` / `SaveFileDialog` | `Ui/FilePicker` (`StorageProvider`。**async になる**) |
+| `MenuItem.IsCheckable` | `ToggleType = MenuItemToggleType.CheckBox` |
+| `ContextMenu.IsOpen = true` | `ContextMenu.Open(control)` |
+| `Style = FindResource("AccentButtonStyle")` | `Classes.Add("accent")` |
+| `BitmapImage` (`BeginInit`/`Freeze`) | `Avalonia.Media.Imaging.Bitmap`。**作法が要らない** |
+| `RenderOptions.BitmapScalingMode="NearestNeighbor"` | `RenderOptions.BitmapInterpolationMode="None"` |
+| `TextBox.VerticalScrollBarVisibility` | `ScrollViewer.SetVerticalScrollBarVisibility(box, ...)` |
+| `new FontFamily("A, B, C")` | `FontFamily.Parse("A, B")` |
+| `Application.Current.Shutdown()` | ライフタイム越しに `IClassicDesktopStyleApplicationLifetime.Shutdown()` |
+| `.xaml` / SDK が生成する入口 | `.axaml` / 自前の `Program.Main` |
+
+### 踏んだこと
+
+#### 1. 閉じるボタン 1 回で設定を 2244 回保存した
+
+**Avalonia の `Shutdown()` はウィンドウを閉じにいくので `Closing` がもう一度上がる。**
+そこで `e.Cancel = true` にしてまた `ShutdownApp()` を呼ぶと、終了できないまま
+保存だけを回し続ける。WPF の `Application.Current.Shutdown()` は
+`Closing` のキャンセルを見ないので起きなかった。
+
+`shuttingDown` フラグを立てて、`Closing` を素通しさせるようにした。
+**閉じるのが遅い、で済ませていたら気づかなかった** (ログを数えて分かった)。
+
+#### 2. ボタンの中身が左上に寄る
+
+WPF の `Button` は既定で中身を中央に置くが、**Avalonia は置かない**。
+`HorizontalContentAlignment` / `VerticalContentAlignment` を明示した。
+
+#### 3. トレイのアイコンが .ico ではなかった
+
+`Resources/DebugTBI.ico` は**中身が BMP** (先頭が `BM`)。
+256×256 4bpp、しかも**全面が単色** (137,165,255) の 32KB。
+2023 年に置いた仮のアイコンがそのまま残っていた。
+同じ見た目の PNG に変換した (568 バイト)。**見た目は変えていない。**
+
+#### 4. ダブルクリックが無い
+
+Avalonia の `TrayIcon` が持つのは `Clicked` だけ。
+**シングルクリックで開く**ようにし、メニューにも「開く」を足した。
+
+#### 5. `ShutdownMode` を明示しないとトレイ常駐が成立しない
+
+既定の「最後のウィンドウが閉じたら終了」だと、隠れた瞬間に終わる。
+`ShutdownMode.OnExplicitShutdown` にして、`desktop.MainWindow` には**入れない**
+(入れると Avalonia が起動時に Show してしまう)。
+
+#### 6. アクセシビリティが落ちた (未解決)
+
+**Avalonia の `MenuItem` は UIA に `InvokePattern` を出さない**
+(`ScrollItemPattern` だけ)。WPF では出ていた。
+デバイス選択メニューがスクリーンリーダーや自動操作から押せない。
+実マウスのクリックでは動くので実用上は困らないが、**退化ではある**。
+検証用のスクリプトは実マウスのクリックに切り替えた。
+
+### 検証 (実機)
+
+| | 確かめたこと | 結果 |
+|---|---|---|
+| 39 | 起動して設定を読む / BLE サーバが立つ | 前と同じログ |
+| 40 | 画面が描ける・日本語が出る | 崩れなし (蟹 / ペースト / スマホも追従) |
+| 41 | セルを選ぶと強調される | `accent` が付いた |
+| 42 | 終了 | 保存 1 回、0 秒で終了 (修正前は 2244 回) |
+| 43 | デバイスメニュー | 4 項目が出て、選ぶと編集対象が変わる |
+| 44 | タブレットが BLE で繋がる | HELLO → セッション確立 → レイアウト 20 フレーム |
+| 45 | **タブレットからホットキーを押す** | TAB-Z/X/C が `zxc` として届いた (BLE → SendInput → Avalonia の TextBox) |
+| 46 | `crk.Volume()` (COM を UI スレッドで) | `14` を返した。Windows の音量表示と一致 |
+| 47 | スクリプトの暴走の打ち切り (8c-1) | Avalonia でも `2000 ミリ秒を超えたので打ち切りました。` |
+| 48 | グローバルキーフック | 「変更中」になり Ctrl+F7 を拾って `Control + F7` と表示 |
+| 49 | ペアリング画面 | QR が鮮明に出る (補間なし)、Esc で閉じて受け入れも終了 |
+| 50 | トレイアイコン | 通知領域のあふれに出る。見た目は前と同じ |
+| 51 | トレイの「閉じる」 | 保存して終了 |
+| 52 | 多重起動の抑止 | 2 つ目は弾かれ、1 つ目のウィンドウが出た |
+
+### ついでに直したもの
+
+設定側 (右の列) を `ScrollViewer` に入れた。WPF 版では入っておらず、
+スクリプトの設定 UI (高さ 200〜340 のテキストボックス + ボタン 6 個) を開くと
+600 の高さに収まらずはみ出していた。
+
 ## プラグインの方針 (Phase 10)
 
 **まだ着手しない。** Avalonia の後。ここには「後で困らないために今決めておくこと」
@@ -2047,7 +2152,9 @@ Phase 5b の実機検証で **Camera.MAUI 1.5.1 では QR を読めない**こ�
   BLEとロジックが安定してからUIを載せ替える (「Phase 9 の仕様」参照)。
   - **9a — 下ごしらえ** ✅ 完了。UI 以外から WPF/WinForms を抜いた
     (「Avalonia 移行の下ごしらえ」参照)。
-  - **9b — 載せ替え** 着手中。
+  - **9b — 載せ替え** ✅ 完了 (**実機で確認**)。UI 以外は 1 行も触っていない
+    (「Avalonia への載せ替え」参照)。ModernWpf と Hardcodet.NotifyIcon.Wpf、
+    使っていなかった Newtonsoft.Json も落ちた。
   - **9c — `RoslynPad.Editor.Avalonia` の検証**
     (「エディタの内蔵 (Phase 8c-2 で検討)」の 4 項目)。これが通れば 8c-2 へ。
 - **Phase 10 — プラグイン**
@@ -2143,6 +2250,14 @@ Phase 5b の実機検証で **Camera.MAUI 1.5.1 では QR を読めない**こ�
   (「接続が遅い理由と直し方 (6g)」参照)。
   **ただし「PC アプリだけ落ちた」場合は今も気づけない。** Windows が
   GATT の登録を保持し続けるため (同節の「残っている穴」参照)。
-- ~~Avalonia移行時の ModernWpfUI / Hardcodet.NotifyIcon.Wpf の代替選定~~ **確定**。
+- ~~Avalonia移行時の ModernWpfUI / Hardcodet.NotifyIcon.Wpf の代替選定~~ **実装済み (9b)**。
   ModernWpf は標準の Fluent テーマ + `StackPanel`、NotifyIcon は Avalonia 内蔵の
-  `TrayIcon` に置き換える (「Phase 9 の仕様」の対応表)。
+  `TrayIcon` にした。
+- **Avalonia の `MenuItem` が UIA に `InvokePattern` を出さない。**
+  デバイス選択メニューがスクリーンリーダーや自動操作から押せなくなった
+  (WPF では押せた)。実マウスでは動くので実害は小さいが退化ではある。
+  Avalonia 側の作りなので、直すなら独自のメニューを組むことになる。
+  **今は放置**し、困ってから考える。
+- **トレイのアイコンが仮のまま。** 全面が単色の四角
+  (2023 年に置いた `DebugTBI`)。9b で PNG に直したが**見た目は変えていない**。
+  絵を用意する話であって移行の話ではないので、ここに残しておく。

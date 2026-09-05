@@ -1,6 +1,5 @@
-using ModernWpf.Controls;
+using Avalonia.Controls;
 using System;
-using System.Windows.Controls;
 
 namespace CustomRemoteKey.Behaviours.Views
 {
@@ -28,7 +27,7 @@ namespace CustomRemoteKey.Behaviours.Views
             UpdateKeyName();
         }
 
-        public void Build(SimpleStackPanel parent)
+        public void Build(StackPanel parent)
         {
             parent.Children.Add(settingButton);
             parent.Children.Add(keyName);

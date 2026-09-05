@@ -1,11 +1,12 @@
-using Microsoft.Win32;
-using ModernWpf.Controls;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Threading;
+using CustomRemoteKey.Ui;
 using System;
 using System.IO;
 using System.Threading.Tasks;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
 
 namespace CustomRemoteKey.Behaviours.Views
 {
@@ -29,9 +30,8 @@ namespace CustomRemoteKey.Behaviours.Views
             AcceptsTab = true,
             MinHeight = 200,
             MaxHeight = 340,
-            FontFamily = new FontFamily("Consolas, Courier New, monospace"),
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            // Avalonia の FontFamily は Parse で代替候補を並べられる。
+            FontFamily = FontFamily.Parse("Consolas, Courier New"),
             TextWrapping = TextWrapping.NoWrap,
         };
 
@@ -50,7 +50,7 @@ namespace CustomRemoteKey.Behaviours.Views
         readonly TextBlock output = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap,
-            FontFamily = new FontFamily("Consolas, Courier New, monospace"),
+            FontFamily = FontFamily.Parse("Consolas, Courier New"),
         };
 
         /// <summary>
@@ -62,6 +62,11 @@ namespace CustomRemoteKey.Behaviours.Views
         public ScriptBehaviourView(ScriptBehaviour behaviour)
         {
             this.behaviour = behaviour;
+
+            // Avalonia の TextBox にスクロールバーのプロパティは無い。
+            // 中の ScrollViewer に添付プロパティで指示する。
+            ScrollViewer.SetVerticalScrollBarVisibility(source, ScrollBarVisibility.Auto);
+            ScrollViewer.SetHorizontalScrollBarVisibility(source, ScrollBarVisibility.Auto);
 
             source.TextChanged += (s, e) =>
             {
@@ -83,10 +88,10 @@ namespace CustomRemoteKey.Behaviours.Views
             };
 
             browseButton.Content = "ファイルを選ぶ...";
-            browseButton.Click += (s, e) => Browse();
+            browseButton.Click += (s, e) => _ = Browse();
 
             exportButton.Content = "ファイルに書き出す...";
-            exportButton.Click += (s, e) => Export();
+            exportButton.Click += (s, e) => _ = Export();
 
             openButton.Content = "エディタで開く";
             openButton.Click += (s, e) => OpenInEditor();
@@ -117,7 +122,7 @@ namespace CustomRemoteKey.Behaviours.Views
             UpdateMode();
         }
 
-        public void Build(SimpleStackPanel parent)
+        public void Build(StackPanel parent)
         {
             parent.Children.Add(new TextBlock
             {
@@ -142,7 +147,7 @@ namespace CustomRemoteKey.Behaviours.Views
             });
             parent.Children.Add(path);
 
-            var fileButtons = new SimpleStackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var fileButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             fileButtons.Children.Add(browseButton);
             fileButtons.Children.Add(exportButton);
             fileButtons.Children.Add(openButton);
@@ -152,7 +157,7 @@ namespace CustomRemoteKey.Behaviours.Views
             parent.Children.Add(new TextBlock { Text = "打ち切りまでの時間 (ミリ秒)" });
             parent.Children.Add(timeout);
 
-            var buttons = new SimpleStackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             buttons.Children.Add(checkButton);
             buttons.Children.Add(testButton);
             parent.Children.Add(buttons);
@@ -201,28 +206,23 @@ namespace CustomRemoteKey.Behaviours.Views
 
         void OnReloaded()
         {
-            var dispatcher = Application.Current?.Dispatcher;
-            if (dispatcher == null) return;
-
-            dispatcher.BeginInvoke(new Action(() =>
+            // ファイルの見張りは別スレッドから来る。表示を触る前に UI へ寄せる。
+            Dispatcher.UIThread.Post(() =>
             {
                 ShowSource();
                 output.Text = "ファイルが変わったので読み直しました。";
-            }));
+            });
         }
 
-        void Browse()
+        // Avalonia のファイル選択は非同期 (Phase 9b)。
+        async Task Browse()
         {
-            var dialog = new OpenFileDialog
-            {
-                Title = "スクリプトのファイルを選択",
-                Filter = "C# スクリプト (*.csx;*.cs)|*.csx;*.cs|すべてのファイル (*.*)|*.*",
-                InitialDirectory = Model.ConfigStore.DirectoryPath,
-            };
-            if (dialog.ShowDialog() != true) return;
+            string picked = await FilePicker.OpenAsync("スクリプトのファイルを選択",
+                FilePicker.CSharpScript, FilePicker.Any);
+            if (picked == null) return;
 
             // TextChanged が behaviour への反映と UpdateMode まで面倒を見る。
-            path.Text = dialog.FileName;
+            path.Text = picked;
         }
 
         /// <summary>
@@ -230,21 +230,15 @@ namespace CustomRemoteKey.Behaviours.Views
         /// **設定の中で書き始めて、育ったら外に出す**のが自然な流れなので、
         /// その一歩を 1 ボタンにしてある。
         /// </summary>
-        void Export()
+        async Task Export()
         {
-            var dialog = new SaveFileDialog
-            {
-                Title = "スクリプトの書き出し先",
-                Filter = "C# スクリプト (*.csx)|*.csx|すべてのファイル (*.*)|*.*",
-                DefaultExt = ".csx",
-                InitialDirectory = Model.ConfigStore.DirectoryPath,
-                FileName = "script.csx",
-            };
-            if (dialog.ShowDialog() != true) return;
+            string picked = await FilePicker.SaveAsync("スクリプトの書き出し先",
+                "script.csx", "csx", FilePicker.CSharpScript, FilePicker.Any);
+            if (picked == null) return;
 
             try
             {
-                File.WriteAllText(dialog.FileName, behaviour.Source ?? "");
+                File.WriteAllText(picked, behaviour.Source ?? "");
             }
             catch (Exception ex)
             {
@@ -252,8 +246,8 @@ namespace CustomRemoteKey.Behaviours.Views
                 return;
             }
 
-            path.Text = dialog.FileName;
-            output.Text = "書き出しました: " + dialog.FileName;
+            path.Text = picked;
+            output.Text = "書き出しました: " + picked;
         }
 
         /// <summary>既定のエディタで開く。Phase 7 の LaunchBehaviour と同じ経路。</summary>

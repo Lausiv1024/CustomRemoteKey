@@ -1,0 +1,11 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="CustomRemoteKey.App"
+             RequestedThemeVariant="Default">
+
+  <!-- ModernWpf の ThemeResources / XamlControlsResources の代わり。
+       Avalonia の Fluent は標準添付なのでパッケージが 1 つ減る。 -->
+  <Application.Styles>
+    <FluentTheme />
+  </Application.Styles>
+</Application>
