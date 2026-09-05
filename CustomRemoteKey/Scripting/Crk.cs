@@ -2,6 +2,8 @@ using CustomRemoteKey.Behaviours;
 using CustomRemoteKey.Native;
 using System;
 using System.Collections.Concurrent;
+using System.Linq;
+using System.Text;
 using System.Threading;
 
 namespace CustomRemoteKey.Scripting
@@ -203,6 +205,68 @@ namespace CustomRemoteKey.Scripting
 
         internal static readonly ConcurrentDictionary<string, object> SharedStore =
             new ConcurrentDictionary<string, object>();
+
+        // ------------------------------------------------------------------
+        // プラグイン (Phase 10b)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// プラグインが出している API を受け取る (Phase 10b)。
+        ///
+        /// <code>
+        /// var echo = crk.Use&lt;CrkEcho.IEcho&gt;();
+        /// crk.Log(echo.Say("hello"));
+        /// </code>
+        ///
+        /// <para><b>見つからないときは黙って null を返さない。</b>
+        /// どの型が要るのかと、今何が入っているのかを書いた例外にする。
+        /// 「何も起きない」が一番困る、というのは Phase 8 で引いた線と同じ。</para>
+        ///
+        /// <para><c>crk.Obs.*</c> のように生やす形は採れない。
+        /// <see cref="Crk"/> は本体にコンパイル済みなので、実行時に
+        /// プロパティを足せない。型が付いたまま渡せるこの形にしてある
+        /// (Goal.md「Phase 10 の仕様」)。</para>
+        /// </summary>
+        public TService Use<TService>() where TService : class
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var found = Plugins.PluginLoader.Find(typeof(TService)) as TService;
+            if (found != null) return found;
+
+            throw new InvalidOperationException(BuildUseError(typeof(TService)));
+        }
+
+        static string BuildUseError(Type wanted)
+        {
+            var text = new StringBuilder();
+            text.AppendFormat("{0} を出しているプラグインがありません。", wanted.FullName);
+
+            var plugins = Plugins.PluginLoader.Plugins;
+            var failures = Plugins.PluginLoader.Failures;
+
+            if (plugins.Count == 0 && failures.Count == 0)
+            {
+                text.Append(" プラグインは 1 つも置かれていません (");
+                text.Append(Plugins.PluginLoader.DirectoryPath);
+                text.Append(")。");
+                return text.ToString();
+            }
+
+            if (plugins.Count > 0)
+            {
+                text.Append(" 読み込めているのは: ");
+                text.Append(string.Join(", ", plugins.Select(p => p.Name)));
+                text.Append("。");
+            }
+
+            // **読み込めなかったものをここで出す。** 欲しいプラグインを置いたのに
+            // 読み込めていない、というのが一番ありそうな状況なので。
+            foreach (var failure in failures)
+                text.AppendFormat(" [{0}] は読み込めていません: {1}", failure.Name, failure.Reason);
+
+            return text.ToString();
+        }
 
         /// <summary>
         /// ログに出す。設定画面の「試しに実行」では出力欄にも出る。

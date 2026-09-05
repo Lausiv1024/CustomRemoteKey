@@ -72,7 +72,23 @@ namespace CustomRemoteKey.Scripting
         /// 片方だけ足すと**「補完に出るのに走らせるとエラー」**になるので、
         /// 1 か所に置いてある。
         /// </summary>
-        internal static readonly System.Reflection.Assembly[] ReferencedAssemblies =
+        internal static System.Reflection.Assembly[] ReferencedAssemblies =>
+            PluginAssemblies.Length == 0 ? BuiltIn : BuiltIn.Concat(PluginAssemblies).ToArray();
+
+        /// <summary>
+        /// プラグインの dll (Phase 10b)。
+        ///
+        /// **これを足さないと `crk.Use&lt;IEcho&gt;()` の型が解決できない。**
+        /// 走らせる方だけでなく<b>エディタの補完も同じものを引く</b>ので、
+        /// 1 か所に置いてある (8c-2 でそう決めた)。
+        ///
+        /// 起動時に <c>PluginLoader.LoadAll</c> が済んでから読まれる。
+        /// スクリプトの組み立て (<c>PrecompileScripts</c>) より前なので間に合う。
+        /// </summary>
+        static System.Reflection.Assembly[] PluginAssemblies =>
+            Plugins.PluginLoader.Plugins.Select(p => p.Assembly).ToArray();
+
+        static readonly System.Reflection.Assembly[] BuiltIn =
         {
             typeof(object).Assembly,
             typeof(Enumerable).Assembly,
@@ -111,14 +127,37 @@ namespace CustomRemoteKey.Scripting
             "CustomRemoteKey.Scripting.ScriptApi",
         };
 
+        static ScriptOptions options;
+
         /// <summary>
         /// <c>AddReferences</c> であって <c>WithReferences</c> ではない。
         /// 後者だと Roslyn が既定で入れる実行環境のアセンブリまで消えて、
         /// <c>int</c> すら解決できなくなる。
+        ///
+        /// <para><b>1 度組んだら固定する。</b>プラグインは起動時にしか
+        /// 読み込まれないので、後から増えることはない (Phase 10a)。</para>
         /// </summary>
-        static readonly ScriptOptions Options = ScriptOptions.Default
-            .AddReferences(ReferencedAssemblies)
-            .AddImports(Imports);
+        static ScriptOptions Options
+        {
+            get
+            {
+                if (options != null) return options;
+
+                // **プラグインの読み込みより後でなければならない** (Phase 10b)。
+                // 先に組んでしまうと、プラグインの型がスクリプトから見えないまま
+                // 固定される。黙って見えなくなるのが一番困るので、言う。
+                if (!Plugins.PluginLoader.Loaded)
+                {
+                    Console.WriteLine("スクリプトの土台をプラグインより先に組みました。"
+                        + " プラグインの API はスクリプトから見えません"
+                        + " (MainWindow の呼ぶ順番を確かめてください)。");
+                }
+
+                return options = ScriptOptions.Default
+                    .AddReferences(ReferencedAssemblies)
+                    .AddImports(Imports);
+            }
+        }
 
         /// <summary>
         /// コンパイルまで行き着かなかったとき (ファイルが読めないなど) の結果。

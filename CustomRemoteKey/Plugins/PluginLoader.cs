@@ -83,9 +83,16 @@ namespace CustomRemoteKey.Plugins
         /// 全部読む。**起動時に 1 度だけ呼ぶ。**
         /// 読み込んだ dll は外せないので、2 度目は何もしない。
         /// </summary>
+        /// <summary>
+        /// <see cref="LoadAll"/> が済んだか。**プラグインが 0 個でも true。**
+        /// スクリプトの土台を組む順番の確認に使う (Phase 10b)。
+        /// </summary>
+        public static bool Loaded { get; private set; }
+
         public static void LoadAll()
         {
-            if (loaded.Count > 0 || failures.Count > 0) return;
+            if (Loaded) return;
+            Loaded = true;
 
             string root = DirectoryPath;
             if (!Directory.Exists(root)) return;
