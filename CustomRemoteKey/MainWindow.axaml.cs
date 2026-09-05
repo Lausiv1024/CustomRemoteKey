@@ -88,6 +88,11 @@ namespace CustomRemoteKey
                     + "1分ほど保持するため、スマホから繋がらない場合は少し待ってからお試しください。");
             }
 
+            // **設定を読むより先にプラグインを読む** (Phase 10a)。
+            // プラグインはスクリプトに API を足すので、スクリプトを組む
+            // PrecompileScripts より前に揃っていなければならない。
+            Plugins.PluginLoader.LoadAll();
+
             config = ConfigStore.Load();
             currentDevice = config.Devices[0];
 
@@ -1395,6 +1400,7 @@ namespace CustomRemoteKey
             ReleaseAllPressed();
             ble.Stop();
             hook.Unhook();
+            Plugins.PluginLoader.ShutdownAll();
 
             // Avalonia の終了はライフタイム越し。Application に Shutdown は無い。
             var desktop = Avalonia.Application.Current?.ApplicationLifetime

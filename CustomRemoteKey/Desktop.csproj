@@ -54,4 +54,11 @@
     <PackageReference Include="QRCoder" Version="1.4.3" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- プラグインの契約 (Phase 10a)。**本体とプラグインが共有する唯一の dll。**
+         プラグイン側もこれを参照するので、ここに依存を足すとプラグインの
+         作者にも同じ版を強いることになる。 -->
+    <ProjectReference Include="..\CustomRemoteKey.Plugins\CustomRemoteKey.Plugins.csproj" />
+  </ItemGroup>
+
 </Project>

@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>CustomRemoteKey.Plugins</AssemblyName>
+    <RootNamespace>CustomRemoteKey.Plugins</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- **ここには何も参照を足さないこと。**
+       この dll はプラグインの作者が参照するもので、本体と共有される
+       唯一のアセンブリになる (Goal.md「Phase 10 の仕様」)。
+       依存を 1 つ足すたびに、プラグイン側でも同じ版が要ることになる。
+
+       net10.0 であって net10.0-windows ではない。プラグインは
+       Windows の型を触る必要が無く、契約を OS に縛る理由も無い。 -->
+
+</Project>
