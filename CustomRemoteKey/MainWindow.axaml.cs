@@ -100,6 +100,11 @@ namespace CustomRemoteKey
             // 設定を読んだ直後に繋いでおかないと、先にボタンが押されたときに
             // crk.Profile() が黙って何もしないことになる。
             ScriptHost.Host = this;
+
+            // **保存済みの設定をここで配る** (Phase 10c)。忘れると、
+            // 設定画面を開くまでプラグインの設定が効かないことになる。
+            Plugins.PluginSettingsStore.ApplyAll(config);
+
             PrecompileScripts();
 
             BuildProfileButtons();
@@ -813,6 +818,16 @@ namespace CustomRemoteKey
         {
             saveDebounce.Stop();
             saveDebounce.Start();
+        }
+
+        /// <summary>
+        /// プラグインの設定画面を開く (Phase 10c)。
+        /// **開くたびに組み直す。** プラグインが出す項目は
+        /// 呼ぶたびに取り直すので、開き直せば最新になる。
+        /// </summary>
+        void OpenPlugins_Click(object sender, Avalonia.Interactivity.RoutedEventArgs e)
+        {
+            new Ui.PluginWindow(config, MarkConfigDirty).ShowDialog(this);
         }
 
         void SaveConfig()

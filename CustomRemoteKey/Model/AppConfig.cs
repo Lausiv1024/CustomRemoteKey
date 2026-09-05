@@ -20,6 +20,19 @@ namespace CustomRemoteKey.Model
         public int Version { get; set; } = CurrentVersion;
 
         public List<DeviceConfig> Devices { get; set; } = new List<DeviceConfig>();
+
+        /// <summary>
+        /// プラグインの設定 (Phase 10c)。外側の鍵は <c>plugin.json</c> の
+        /// <c>Name</c>、内側はプラグインが出した項目の <c>Key</c>。
+        ///
+        /// <para><b>値は文字列だけで持つ。</b>型を持たせると、プラグインが
+        /// 項目の種類を変えたときに読めなくなる。解釈はプラグインの側の仕事。</para>
+        ///
+        /// <para><b>プラグインを外しても消さない。</b>入れ直したときに
+        /// 設定し直させないため。捨てるのはユーザーが決めること。</para>
+        /// </summary>
+        public Dictionary<string, Dictionary<string, string>> Plugins { get; set; }
+            = new Dictionary<string, Dictionary<string, string>>();
     }
 
     /// <summary>

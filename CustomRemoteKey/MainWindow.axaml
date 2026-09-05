@@ -7,6 +7,12 @@
 
     <Button Name="SelectDevice" Margin="10" VerticalAlignment="Center" Content="デバイスを選択"/>
 
+    <!-- Phase 10c: プラグインの設定。デバイスや面に紐づかない全体の設定なので、
+         右ペイン (面 / ボタンの設定) ではなくここから開く -->
+    <Button Name="OpenPlugins" Margin="10" VerticalAlignment="Center"
+            HorizontalAlignment="Right" Content="プラグイン..."
+            Click="OpenPlugins_Click"/>
+
     <Grid Grid.Row="1" ColumnDefinitions="*,*">
 
       <Grid RowDefinitions="80,Auto,*">
