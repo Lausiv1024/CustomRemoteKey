@@ -7,7 +7,8 @@ using System.Threading;
 namespace CustomRemoteKey.Scripting
 {
     /// <summary>
-    /// スクリプトから見える API (Phase 8)。globals の <c>crk</c> がこれ。
+    /// スクリプトから見える API (Phase 8)。<c>crk</c> がこれ。
+    /// 名前をスクリプトに見せているのは <see cref="ScriptApi"/> (Phase 8c-3)。
     ///
     /// **中身のほとんどは Phase 6〜7 で作ったものの呼び直し。**
     /// 新しく書いたのは <see cref="Http"/> と <see cref="Store"/> だけ。

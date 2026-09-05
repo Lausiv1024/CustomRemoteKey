@@ -28,15 +28,6 @@ namespace CustomRemoteKey.Scripting
     }
 
     /// <summary>
-    /// スクリプトに渡す globals。**フィールド名がそのままスクリプト中の名前になる**
-    /// ので、<c>crk</c> と書けば <see cref="Crk"/> に届く。
-    /// </summary>
-    public sealed class ScriptGlobals
-    {
-        public Crk crk;
-    }
-
-    /// <summary>
     /// コンパイル済みのスクリプト 1 本ぶん。
     /// </summary>
     public sealed class CompiledScript
@@ -72,8 +63,9 @@ namespace CustomRemoteKey.Scripting
         /// <summary>
         /// スクリプトから見えるアセンブリ。
         ///
-        /// 本体のアセンブリも入れてある。globals の型を解決するために要り、
-        /// ついでにスクリプトから <c>CustomRemoteKey.*</c> を直に触れる。
+        /// 本体のアセンブリも入れてある。<see cref="ScriptApi"/> と
+        /// <see cref="Crk"/> を解決するために要り、ついでにスクリプトから
+        /// <c>CustomRemoteKey.*</c> を直に触れる。
         /// **サンドボックスは無い**という前提と矛盾しない (Goal.md 参照)。
         ///
         /// <b>エディタの補完もこれを引く</b> (<see cref="ScriptEditorHost"/>)。
@@ -111,6 +103,12 @@ namespace CustomRemoteKey.Scripting
             "System.Threading.Tasks",
             "System.Text.Json",
             "CustomRemoteKey.Scripting",
+
+            // **名前空間ではなく型。** 型を書くと Roslyn は using static として
+            // 扱うので、ScriptApi の静的プロパティ crk が裸の名前で見える
+            // (Phase 8c-3)。これが globals の代わり。**この 1 行が
+            // エディタと走らせる方の両方に効く**のがこの形の値打ち。
+            "CustomRemoteKey.Scripting.ScriptApi",
         };
 
         /// <summary>
@@ -139,13 +137,13 @@ namespace CustomRemoteKey.Scripting
             if (string.IsNullOrWhiteSpace(source))
             {
                 // 空でもエラーにはしない。割り当てた直後がこの状態になる。
-                result.Press = CSharpScript.Create<object>("", Options, typeof(ScriptGlobals));
+                result.Press = CSharpScript.Create<object>("", Options);
                 return result;
             }
 
             try
             {
-                var body = CSharpScript.Create<object>(source, Options, typeof(ScriptGlobals));
+                var body = CSharpScript.Create<object>(source, Options);
 
                 // **診断は書き換える前のソースから採る。** ユーザーが見ている
                 // 文字列と行番号を食い違わせないため (Goal.md「暴走を止める」)。
@@ -205,7 +203,7 @@ namespace CustomRemoteKey.Scripting
 
             if (ReferenceEquals(injected, source)) return original;
 
-            var guarded = CSharpScript.Create<object>(injected, Options, typeof(ScriptGlobals));
+            var guarded = CSharpScript.Create<object>(injected, Options);
 
             string errors = Format(guarded.Compile());
             if (errors == null) return guarded;
@@ -262,13 +260,15 @@ namespace CustomRemoteKey.Scripting
         /// </summary>
         public static async Task RunAsync(Script<object> script, Crk crk, CancellationToken ct)
         {
-            var globals = new ScriptGlobals { crk = crk };
+            // スクリプトの中の crk がこれになる (Phase 8c-3)。globals は渡さない。
+            ScriptApi.Enter(crk);
 
             // ループに差し込んだ ScriptGuard.Tick() がこれを見る。
-            // ここは Task.Run の中なので、置いても呼び出し元には漏れない。
             ScriptGuard.Enter(ct);
 
-            var state = await script.RunAsync(globals, ct).ConfigureAwait(false);
+            // どちらも AsyncLocal なので、ここが Task.Run の中である限り
+            // 呼び出し元には漏れず、同時に走る別のスクリプトとも混ざらない。
+            var state = await script.RunAsync(cancellationToken: ct).ConfigureAwait(false);
 
             if (state.ReturnValue is Task returned)
                 await returned.ConfigureAwait(false);

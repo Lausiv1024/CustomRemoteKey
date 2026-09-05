@@ -20,9 +20,8 @@ namespace CustomRemoteKey.Behaviours.Views
     /// 土台の用意に 0.5 秒ほどかかるので**エディタを最初に開いたときに**作り、
     /// それまでは素のテキストエディタとして打てる (待たせない)。</para>
     ///
-    /// <para><b>今は <c>crk</c> だけ「存在しません」と波線が出る。</b>
-    /// 補完の土台に globals を教える口が RoslynPad に無いため
-    /// (Goal.md「エディタの検証」)。<b>走らせる方は問題なく動く。</b></para>
+    /// <para><c>crk</c> も含めて波線は出ない (Phase 8c-3)。
+    /// 見せ方は <see cref="ScriptApi"/> を参照。</para>
     ///
     /// 「試しに実行」は必須。**コンパイルエラーをその場に出す。**
     /// 保存してスマホを取って押しに行って初めて気づくのでは遅い。
@@ -195,14 +194,6 @@ namespace CustomRemoteKey.Behaviours.Views
             {
                 Text = "void OnPress() / void OnRelease() を書けば押下と離しを分けられる。"
                      + " 書かなければ本文全体が押下時の処理になる。",
-                TextWrapping = TextWrapping.Wrap,
-                Opacity = 0.7,
-            });
-            parent.Children.Add(new TextBlock
-            {
-                // 出ることが分かっていれば戸惑わない。黙って波線を出す方が悪い。
-                Text = "※ crk にだけ「存在しません」と波線が出るが、走らせる方は動く"
-                     + " (補完の土台に crk を教える手立てが今は無い)。",
                 TextWrapping = TextWrapping.Wrap,
                 Opacity = 0.7,
             });
