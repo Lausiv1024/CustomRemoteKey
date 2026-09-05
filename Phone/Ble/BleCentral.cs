@@ -262,7 +262,12 @@ internal sealed class BleCentral
 
             if (attempt == 1)
             {
-                Report("接続を確立できませんでした。GATT キャッシュを捨ててやり直します。");
+                // **文面を OS で変える** (Phase 11 の下ごしらえ)。
+                // GATT キャッシュを捨てられるのは Android だけなので、
+                // それ以外で同じ文を出すと、していないことを報告することになる。
+                Report(GattCacheCanBeDropped
+                    ? "接続を確立できませんでした。GATT キャッシュを捨ててやり直します。"
+                    : "接続を確立できませんでした。繋ぎ直します。");
                 RefreshGattCache(device);
                 try { await _adapter.DisconnectDeviceAsync(device); } catch { }
                 await Task.Delay(1500, ct);
@@ -511,6 +516,27 @@ internal sealed class BleCentral
     /// オフロードフィルタが 128bit を扱いきれていない)。
     /// 拾えたあとで見る分には確実な印なので、ここで使う。
     /// </summary>
+    /// <summary>
+    /// この OS がスキャン結果に生の広告バイト (AD type) を載せてくるか
+    /// (Phase 11 の下ごしらえ)。
+    ///
+    /// <para>Android は載せる。iOS は載せない。CoreBluetooth が返すのは
+    /// <c>CBAdvertisementData</c> の決まった鍵だけで、<b>Flags は無い</b>。
+    /// Plugin.BLE はそこから <c>AdvertisementRecords</c> を組み直しているので、
+    /// iOS では Flags のレコードが出てこない。</para>
+    ///
+    /// <para><b>実機で確かめていない。</b>iPhone が無いため
+    /// (Goal.md「iOS のための下ごしらえ」)。CoreBluetooth の仕様から
+    /// 「出ないものを必須にしてはいけない」と判断しただけで、
+    /// iOS で繋がることを確かめたわけではない。</para>
+    /// </summary>
+    const bool RawAdvertisementFlagsAvailable =
+#if ANDROID
+        true;
+#else
+        false;
+#endif
+
     static bool LooksLikeServer(IDevice device)
     {
         // こちらのサービス UUID が載っていれば、それ以上確かな印は無い。
@@ -544,7 +570,18 @@ internal sealed class BleCentral
 
         // 128bit が拾えていないとき用の弱い判定。スキャン応答が
         // まだ届いていない段階ではこちらで拾う。
-        return flags && deviceInfo;
+        //
+        // **Flags を必須にできるのは Android だけ** (Phase 11 の下ごしらえ)。
+        // iOS の CoreBluetooth は生の広告バイトを渡さず、
+        // CBAdvertisementData の鍵から組み直したものしか出さない。
+        // **Flags (AD type 0x01) はそこに含まれない**ので、
+        // flags は iOS では永久に false になる。
+        // そのまま `flags && deviceInfo` にすると、iOS ではこの弱い判定が
+        // 絶対に成立しない = 128bit を拾えなかったときに手がかりが 0 になる。
+        //
+        // 判定を緩めるのは Flags を出せない側だけにする。**Android の判定は変えない**
+        // (緩めると候補が増え、ProbeCandidates が余計な相手に繋ぎに行く)。
+        return RawAdvertisementFlagsAvailable ? flags && deviceInfo : deviceInfo;
     }
 
     /// <summary>
@@ -774,9 +811,27 @@ internal sealed class BleCentral
     }
 
     /// <summary>
+    /// GATT のサービスキャッシュを捨てられる OS か (Phase 11 の下ごしらえ)。
+    ///
+    /// Android だけ。iOS には相当する手立てが無い
+    /// (CoreBluetooth はキャッシュの破棄を公開していない)。
+    /// **報告の文面をこれで変える。** していないことを
+    /// 「しました」と出さないため。
+    /// </summary>
+    const bool GattCacheCanBeDropped =
+#if ANDROID
+        true;
+#else
+        false;
+#endif
+
+    /// <summary>
     /// Android の GATT サービスキャッシュを捨てる。
     /// BluetoothGatt.refresh() は公開 API ではないので、Java のリフレクション経由で呼ぶ。
     /// 端末やバージョンによっては塞がれているため、失敗しても処理は続ける。
+    ///
+    /// **Android 以外では何もしない。** それでも呼ぶ側は分岐しない。
+    /// 2 度目の接続を試すこと自体には意味があるので (Phase 11 の下ごしらえ)。
     /// </summary>
     static void RefreshGattCache(IDevice device)
     {
