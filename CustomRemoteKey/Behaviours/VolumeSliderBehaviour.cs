@@ -9,10 +9,10 @@ namespace CustomRemoteKey.Behaviours
     ///
     /// 絶対値スライダー向け。ツマミの位置がそのまま音量になり、
     /// **他のアプリが音量を変えたときは PC 側から現在値 (0x15) を送り返して
-    /// ツマミを合わせる** (ポーリングは MainWindow 側)。
+    /// ツマミを合わせる** (PhoneStateSynchronizer が現在値を送信する)。
     ///
     /// 相対値スライダーに割り当てても動くようにしてある (ジョグダイヤルで
-    /// 上げ下げする使い方)。定義と実際の食い違いは MainWindow が弾くので、
+    /// 上げ下げする使い方)。定義と実際の食い違いは RemoteInputController が弾くので、
     /// ここに届く時点で種類は合っている。
     /// </summary>
     public sealed class VolumeSliderBehaviour : SliderBehaviour

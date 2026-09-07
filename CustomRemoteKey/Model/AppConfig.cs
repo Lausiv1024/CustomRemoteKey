@@ -93,8 +93,11 @@ namespace CustomRemoteKey.Model
             Profiles ??= new List<ProfileConfig>();
             while (Profiles.Count < DefaultLayout.ProfileCount)
                 Profiles.Add(ProfileConfig.CreateDefault());
-            foreach (var profile in Profiles)
-                profile.EnsureSize(MaxCols, MaxRows);
+            for (int i = 0; i < Profiles.Count; i++)
+            {
+                Profiles[i] ??= ProfileConfig.CreateDefault();
+                Profiles[i].EnsureSize(MaxCols, MaxRows);
+            }
         }
     }
 
@@ -162,6 +165,7 @@ namespace CustomRemoteKey.Model
             // 本数を減らしても定義が残るのはボタンと同じ考え方。
             SliderCount = Math.Clamp(SliderCount, 0, DefaultLayout.MaxSliders);
             while (Sliders.Count < DefaultLayout.MaxSliders) Sliders.Add(new SliderConfig());
+            for (int i = 0; i < Sliders.Count; i++) Sliders[i] ??= new SliderConfig();
             if (Sliders.Count > DefaultLayout.MaxSliders)
                 Sliders.RemoveRange(DefaultLayout.MaxSliders, Sliders.Count - DefaultLayout.MaxSliders);
         }

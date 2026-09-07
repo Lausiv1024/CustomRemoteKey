@@ -127,6 +127,20 @@ namespace CustomRemoteKey.Ble
         // Control opcode (Central -> Peripheral)
         // ------------------------------------------------------------------
         public const byte OpButton = 0x01;
+
+        internal static bool IsValidControl(byte[] data)
+        {
+            if (data == null || data.Length != 4) return false;
+            if (data[0] == OpRequestLayout) return true;
+            if (data[1] >= Model.DefaultLayout.ProfileCount) return false;
+            return data[0] switch
+            {
+                OpButton => data[3] <= 1,
+                OpProfile => true,
+                OpAnalog or OpAnalogDelta => data[2] < MaxSliders,
+                _ => false
+            };
+        }
         public const byte OpProfile = 0x02;
         /// <summary>
         /// スライダーの絶対値 (Phone -> PC)。[0x03][profile][sliderId][value 0-255]

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -72,21 +72,7 @@ namespace CustomRemoteKey.Model
                 }
 
                 var json = File.ReadAllText(FilePath);
-                var config = JsonSerializer.Deserialize<AppConfig>(json, Options);
-                if (config == null) return CreateDefault();
-
-                config.Devices ??= new System.Collections.Generic.List<DeviceConfig>();
-
-                // **EnsureProfiles より先に移行する。** EnsureProfiles は Cols を
-                // 丸めてしまうので、保存時の列数で座標を振れなくなる。
-                Migrate(config);
-
-                foreach (var device in config.Devices)
-                    device.EnsureProfiles();
-
-                if (config.Devices.Count == 0)
-                    config.Devices.Add(DeviceConfig.CreateDefault("未登録のデバイス"));
-
+                var config = Deserialize(json);
                 Console.WriteLine("設定を読み込みました: {0} ({1} デバイス)", FilePath, config.Devices.Count);
                 return config;
             }
@@ -97,6 +83,29 @@ namespace CustomRemoteKey.Model
                 TryBackupBrokenFile();
                 return CreateDefault();
             }
+        }
+
+        internal static string Serialize(AppConfig config) => JsonSerializer.Serialize(config, Options);
+
+        internal static AppConfig Deserialize(string json)
+        {
+            var config = JsonSerializer.Deserialize<AppConfig>(json, Options);
+            if (config == null) return CreateDefault();
+
+            config.Devices ??= new System.Collections.Generic.List<DeviceConfig>();
+            config.Devices.RemoveAll(device => device == null);
+
+            // **EnsureProfiles より先に移行する。** EnsureProfiles は Cols を
+            // 丸めてしまうので、保存時の列数で座標を振れなくなる。
+            Migrate(config);
+
+            foreach (var device in config.Devices)
+                device.EnsureProfiles();
+
+            if (config.Devices.Count == 0)
+                config.Devices.Add(DeviceConfig.CreateDefault("未登録のデバイス"));
+
+            return config;
         }
 
         /// <summary>
@@ -126,22 +135,15 @@ namespace CustomRemoteKey.Model
             config.Version = AppConfig.CurrentVersion;
         }
 
-        public static void Save(AppConfig config)
+        public static SaveResult Save(AppConfig config)
         {
             try
             {
-                Directory.CreateDirectory(DirectoryPath);
-
-                // 書き込み中の電源断で設定を失わないよう、一時ファイル経由で置き換える
-                var temp = FilePath + ".tmp";
-                File.WriteAllText(temp, JsonSerializer.Serialize(config, Options));
-
-                if (File.Exists(FilePath)) File.Replace(temp, FilePath, null);
-                else File.Move(temp, FilePath);
+                return AtomicConfigFile.Write(FilePath, Serialize(config));
             }
             catch (Exception ex)
             {
-                Console.WriteLine("設定の保存に失敗: {0}", ex.Message);
+                return new SaveResult(false, ex.Message);
             }
         }
 

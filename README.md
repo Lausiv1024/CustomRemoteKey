@@ -62,3 +62,14 @@ Goal.md の **Phase 4 まで完了**。
 
 - ペアリング・認証・暗号化 (誰でも接続できる) — Phase 5
 - ボタン名やグリッドサイズのスマホへの同期 — Phase 6
+
+## 回帰テスト
+
+Windowsの開発環境で `pwsh -File tests/Run-Regression.ps1` を実行する。
+保存・終了判断と、通信・押下状態・設定移行を検証する。
+スマホ実機やBLE接続は不要。詳しくは [回帰テストの説明](tests/CoreRegression/README.md) を参照。
+
+## 入力と同期の構成
+
+`MainWindow`から実行時の入力管理・Phoneへの同期・接続イベント管理を分離した。
+各クラスの責務と処理の流れは [入力と同期の読み方](CustomRemoteKey/Runtime/README.md) を参照。

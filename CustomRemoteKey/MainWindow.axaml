@@ -3,7 +3,29 @@
         x:Class="CustomRemoteKey.MainWindow"
         Closing="Window_Closing"
         Title="CustomRemoteKey Desktop" Height="600" Width="800">
-  <Grid RowDefinitions="50,*">
+  <Grid RowDefinitions="50,*,Auto">
+
+    <Border x:Name="SaveErrorBanner" Grid.Row="2" IsVisible="False"
+            Background="#FFF0CC" Padding="12">
+      <StackPanel Spacing="6">
+        <TextBlock Foreground="#633B00" TextWrapping="Wrap"
+                   Text="設定を保存できませんでした。変更はこのアプリ内に残っています。"/>
+        <TextBlock x:Name="SaveErrorDetail" Foreground="#633B00" TextWrapping="Wrap"/>
+        <Button Content="再試行" Click="RetrySave_Click"
+                Background="#FFE0A0" Foreground="#633B00">
+          <Button.Styles>
+            <Style Selector="Button:pointerover /template/ ContentPresenter">
+              <Setter Property="Background" Value="#FFD080"/>
+              <Setter Property="Foreground" Value="#633B00"/>
+            </Style>
+            <Style Selector="Button:pressed /template/ ContentPresenter">
+              <Setter Property="Background" Value="#FFC060"/>
+              <Setter Property="Foreground" Value="#633B00"/>
+            </Style>
+          </Button.Styles>
+        </Button>
+      </StackPanel>
+    </Border>
 
     <Button Name="SelectDevice" Margin="10" VerticalAlignment="Center" Content="デバイスを選択"/>
 

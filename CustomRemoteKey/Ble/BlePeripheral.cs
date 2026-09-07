@@ -1,4 +1,4 @@
-﻿using CustomRemoteKey.Ble.Security;
+using CustomRemoteKey.Ble.Security;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -102,7 +102,7 @@ namespace CustomRemoteKey.Ble
     /// CONFIRM の検証が通るまで <see cref="IsAuthenticated"/> は false のままで、
     /// その間の Control への書き込みはすべて捨てる。
     /// </summary>
-    internal sealed class ClientSession
+    internal sealed class ClientSession : ControlReceiveState
     {
         /// <summary>GattSession.DeviceId.Id。接続してきた相手を識別する。</summary>
         public string Key { get; set; }
@@ -136,29 +136,6 @@ namespace CustomRemoteKey.Ble
         /// 増やすところと暗号化するところは必ず <see cref="Gate"/> の中で行う。
         /// </summary>
         public ulong SendCounter { get; set; }
-
-        /// <summary>
-        /// 受け取った Control のカウンタのうち一番大きいもの。リプレイ判定の窓の右端。
-        /// </summary>
-        public ulong HighestReceivedCounter { get; set; }
-
-        /// <summary>
-        /// リプレイ判定の窓。**bit 0 が <see cref="HighestReceivedCounter"/> 自身**で、
-        /// bit n は「その n 個前のカウンタ」。立っていれば「もう受け入れた」。
-        /// </summary>
-        public ulong ReceivedWindow { get; set; }
-
-        /// <summary>
-        /// 次に流すカウンタ。0 は「まだ 1 本も受け取っていない」。
-        /// 先に届いてしまったものは、この番号が揃うまで <see cref="Pending"/> で待つ。
-        /// </summary>
-        public ulong NextExpected { get; set; }
-
-        /// <summary>
-        /// 順番待ちをしている Control の平文。キーはカウンタ。昇順に並ぶことに依存している。
-        /// </summary>
-        public SortedDictionary<ulong, byte[]> Pending { get; }
-            = new SortedDictionary<ulong, byte[]>();
 
         /// <summary>穴の期限を張ってあるか。二重に張らないための印。</summary>
         public bool GapDeadlineArmed { get; set; }
@@ -216,14 +193,8 @@ namespace CustomRemoteKey.Ble
     /// Auth ではペアリング (5b) とセッション確立 (5c) を扱う。
     /// Control/State の暗号化 (5d) はまだ。
     /// </summary>
-    internal sealed class BlePeripheral
+    internal sealed class BlePeripheral : IPhoneStateTransport
     {
-        /// <summary>
-        /// リプレイ判定の窓幅 (フレーム数)。<c>ulong</c> のビット数そのもの。
-        /// これより古いカウンタは、まだ通していなくても捨てる。
-        /// </summary>
-        const int ReplayWindowSize = 64;
-
         /// <summary>
         /// 生存通知 (0x17) を送る間隔。スマホは 12 秒来なければ切るので、
         /// **その 1/3 以下に保つこと。** 1 回落ちても切られない余裕を残す。
@@ -1056,9 +1027,9 @@ namespace CustomRemoteKey.Ble
         /// </summary>
         void DispatchControl(ClientSession session, byte[] data)
         {
-            if (data.Length < 4)
+            if (!CrkProtocol.IsValidControl(data))
             {
-                Report("Control のフォーマットが不正 (4 バイト未満)。");
+                Report("Control の長さ、opcode、番号または値が不正です。");
                 return;
             }
 
@@ -1145,7 +1116,7 @@ namespace CustomRemoteKey.Ble
                     return null;
                 }
 
-                if (!AcceptCounter(session, counter))
+                if (!session.AcceptCounter(counter))
                 {
                     Report(string.Format(
                         "リプレイの Control を破棄しました (counter={0}, 最新={1})。",
@@ -1155,45 +1126,6 @@ namespace CustomRemoteKey.Ble
             }
 
             return plaintext;
-        }
-
-        /// <summary>
-        /// リプレイ判定。**同じカウンタは一度しか通さない**が、直前より小さいという
-        /// だけでは捨てない。窓の中にあって、まだ通していなければ受け入れる。
-        ///
-        /// 「直前より大きいこと」を条件にしていた頃は、下の層で入れ替わって届いた
-        /// フレームがリプレイ扱いで消えていた (Goal.md「Control の入れ替わりは
-        /// どこで起きるか」)。IPsec / DTLS / WireGuard と同じ形に直したもので、
-        /// **各カウンタが 1 回しか通らない点は変わらないのでリプレイ防御は弱まらない。**
-        /// 窓から出るほど古いものは、まだ通していなくても捨てる。
-        ///
-        /// <see cref="ClientSession.Gate"/> の中で呼ぶこと。
-        /// </summary>
-        static bool AcceptCounter(ClientSession session, ulong counter)
-        {
-            // 送信側は 1 から始める (++SendCounter)。0 が載ることはない。
-            if (counter == 0) return false;
-
-            if (counter > session.HighestReceivedCounter)
-            {
-                // 窓を進める。飛んだ幅だけ左へずらし、bit 0 に今回を立てる。
-                ulong ahead = counter - session.HighestReceivedCounter;
-                session.ReceivedWindow = ahead >= ReplayWindowSize
-                    ? 0UL
-                    : session.ReceivedWindow << (int)ahead;
-                session.ReceivedWindow |= 1UL;
-                session.HighestReceivedCounter = counter;
-                return true;
-            }
-
-            ulong back = session.HighestReceivedCounter - counter;
-            if (back >= ReplayWindowSize) return false;             // 古すぎる。窓の外。
-
-            ulong bit = 1UL << (int)back;
-            if ((session.ReceivedWindow & bit) != 0) return false;   // もう通した。
-
-            session.ReceivedWindow |= bit;
-            return true;
         }
 
         /// <summary>
@@ -1209,22 +1141,12 @@ namespace CustomRemoteKey.Ble
             lock (session.Gate)
             {
                 // 最初の 1 本が基準。番号がいくつから始まっても構わない。
-                if (session.NextExpected == 0) session.NextExpected = counter;
-
-                if (counter < session.NextExpected)
+                if (!session.Enqueue(counter, plaintext, ready, ReorderCapacity, out lost))
                 {
-                    // 期限切れで先へ進んだ後から届いた。今さら流すと順序が壊れる。
-                    Report(string.Format(
-                        "並べ替えに間に合わなかった Control を破棄しました (counter={0}, 期待={1})。",
+                    Report(string.Format("並べ替えに間に合わなかった Control を破棄しました (counter={0}, 期待={1})。",
                         counter, session.NextExpected));
                     return;
                 }
-
-                session.Pending[counter] = plaintext;
-                DrainPending(session, ready);
-
-                if (session.Pending.Count >= ReorderCapacity)
-                    lost = SkipGap(session, ready);
 
                 if (session.Pending.Count > 0 && !session.GapDeadlineArmed)
                 {
@@ -1239,37 +1161,6 @@ namespace CustomRemoteKey.Ble
             foreach (var frame in ready) DispatchControl(session, frame);
 
             if (armDeadline) ArmGapDeadline(session);
-        }
-
-        /// <summary>
-        /// 期待している番号から**連続している分だけ**取り出す。穴に当たったら止まる。
-        /// <see cref="ClientSession.Gate"/> の中で呼ぶこと。
-        /// </summary>
-        static void DrainPending(ClientSession session, List<byte[]> into)
-        {
-            byte[] next;
-            while (session.Pending.TryGetValue(session.NextExpected, out next))
-            {
-                session.Pending.Remove(session.NextExpected);
-                into.Add(next);
-                session.NextExpected++;
-            }
-        }
-
-        /// <summary>
-        /// 穴を諦めて、溜まっている中で一番若い番号まで飛ばす。戻り値は飛ばした本数。
-        /// <see cref="ClientSession.Gate"/> の中で呼ぶこと。
-        /// </summary>
-        static ulong SkipGap(ClientSession session, List<byte[]> into)
-        {
-            ulong first = 0;
-            foreach (var key in session.Pending.Keys) { first = key; break; }  // 昇順
-            if (first == 0) return 0;
-
-            ulong lost = first - session.NextExpected;
-            session.NextExpected = first;
-            DrainPending(session, into);
-            return lost;
         }
 
         /// <summary>
@@ -1301,8 +1192,8 @@ namespace CustomRemoteKey.Ble
                     session.GapDeadlineArmed = false;
 
                     // 待っている間に埋まったかもしれない。まずはそれを流す。
-                    DrainPending(session, ready);
-                    if (session.Pending.Count > 0) lost = SkipGap(session, ready);
+                    session.DrainPending(ready);
+                    if (session.Pending.Count > 0) lost = session.SkipGap(ready);
 
                     if (session.Pending.Count > 0)
                     {
