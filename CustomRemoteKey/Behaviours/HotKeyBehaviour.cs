@@ -37,6 +37,8 @@ namespace CustomRemoteKey.Behaviours
         public bool HasCtrl { get; set; }
         public bool HasAlt { get; set; }
         public int Key { get; set; }
+        /// <summary>同じ仮想キーコードを持つ通常 Enter とテンキー Enter などを区別する。</summary>
+        public bool IsExtendedKey { get; set; }
 
         // 押下状態とリピートタイマーは、BLE のスレッドとタイマースレッドの両方から
         // 触られる。lock で完全に直列化しておかないと、KeyUp の後に KeyDown が
@@ -57,7 +59,8 @@ namespace CustomRemoteKey.Behaviours
                 isPressed = true;
 
                 SimulateKeyDown();
-                repeatTimer = new System.Threading.Timer(OnRepeatTick, null, RepeatDelay, RepeatInterval);
+                if (Native.HotKeyCatalog.IsRepeatable(Key))
+                    repeatTimer = new System.Threading.Timer(OnRepeatTick, null, RepeatDelay, RepeatInterval);
             }
         }
 
@@ -93,7 +96,7 @@ namespace CustomRemoteKey.Behaviours
             if (HasCtrl) WinAPI.KeyDown(VkLControl);
             if (HasShift) WinAPI.KeyDown(VkLShift);
             if (HasAlt) WinAPI.KeyDown(VkLMenu);
-            if (Key != 0) WinAPI.KeyDown(Key);
+            if (Key != 0) WinAPI.KeyDown(Key, IsExtendedKey);
         }
 
         void SimulateKeyUp()
@@ -102,7 +105,7 @@ namespace CustomRemoteKey.Behaviours
             if (HasCtrl) WinAPI.KeyUp(VkLControl);
             if (HasShift) WinAPI.KeyUp(VkLShift);
             if (HasAlt) WinAPI.KeyUp(VkLMenu);
-            if (Key != 0) WinAPI.KeyUp(Key);
+            if (Key != 0) WinAPI.KeyUp(Key, IsExtendedKey);
         }
 
         /// <summary>設定変更で押下状態をリセットする。</summary>
@@ -110,6 +113,7 @@ namespace CustomRemoteKey.Behaviours
         {
             HasWin = HasShift = HasCtrl = HasAlt = false;
             Key = 0;
+            IsExtendedKey = false;
         }
 
         public void Dispose() => OnReleased();

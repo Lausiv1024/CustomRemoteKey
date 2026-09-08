@@ -43,9 +43,16 @@ namespace CustomRemoteKey
             KeyOperation(key, true);
         }
 
+        public static void KeyDown(int key, bool extended)
+        {
+            KeyOperation(key, true, extended);
+        }
+
         public static void KeyUp(int key) => KeyOperation(key, false);
 
-        public static void KeyOperation(int key, bool keyState)
+        public static void KeyUp(int key, bool extended) => KeyOperation(key, false, extended);
+
+        public static void KeyOperation(int key, bool keyState, bool extended = false)
         {
             INPUT[] inputs = new INPUT[1];
             int vsc = MapVirtualKey(key, MAPVK_VK_TO_VSC);
@@ -53,7 +60,8 @@ namespace CustomRemoteKey
             inputs[0].type = 1;
             inputs[0].ui.keyboard.wVk = (short)key;
             inputs[0].ui.keyboard.wScan = (short)vsc;
-            inputs[0].ui.keyboard.dwFlags = keyState ? 0 : KEYEVENTF_KEYUP;
+            inputs[0].ui.keyboard.dwFlags = (keyState ? 0 : KEYEVENTF_KEYUP)
+                | (extended ? KEYEVENTF_EXTENDKEY : 0);
             inputs[0].ui.keyboard.time = 0;
             inputs[0].ui.keyboard.dwExtraInfo = IntPtr.Zero;
             SendInput(inputs.Length, inputs, Marshal.SizeOf(inputs[0]));

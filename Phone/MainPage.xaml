@@ -1,9 +1,9 @@
 ﻿<?xml version="1.0" encoding="utf-8" ?>
 <ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
-             x:Class="Phone.MainPage" Title="Controls" Disappearing="ContentPage_Disappearing" Appearing="ContentPage_Appearing">
+             x:Class="Phone.MainPage" Title="操作パネル" Disappearing="ContentPage_Disappearing" Appearing="ContentPage_Appearing">
     <ContentPage.ToolbarItems>
-        <ToolbarItem Clicked="ToolbarItem_Clicked">
+        <ToolbarItem Text="設定" Clicked="ToolbarItem_Clicked">
             <ToolbarItem.IconImageSource>
                 <FontImageSource FontFamily="CustomFontIcons" Glyph="&#xe994;"/>
             </ToolbarItem.IconImageSource>
@@ -12,22 +12,22 @@
     <Grid x:Name="AllParent">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="80"/>
+            <RowDefinition Height="60"/>
             <RowDefinition/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- TODO Phase 2b 用のデバッグ UI。Phase 3 で接続まわりを整理したら畳む -->
+        <!-- 接続状態と手動接続は診断表示を隠しているときも利用できる。 -->
         <Grid Margin="5,5,5,0" ColumnDefinitions="*,Auto">
             <Label x:Name="ConnectionState" Text="未接続" VerticalOptions="Center" Margin="8,0"/>
-            <Button x:Name="ConnectButton" Grid.Column="1" Text="接続" Clicked="ConnectButton_Clicked"/>
+            <Button x:Name="ConnectButton" Grid.Column="1" Text="準備中…" IsEnabled="False" Clicked="ConnectButton_Clicked"/>
         </Grid>
 
         <Grid x:Name="ProfileSelect" Grid.Row="1">
 
         </Grid>
-        <Grid Grid.Row="2" x:Name="ControlButtonDeck" Margin="5,30,5,5">
+        <Grid Grid.Row="2" x:Name="ControlButtonDeck" Margin="5,8,5,5">
 
         </Grid>
 
@@ -35,8 +35,11 @@
         <VerticalStackLayout Grid.Row="3" x:Name="SliderArea" IsVisible="False"
                              Margin="10,0,10,4" Spacing="2"/>
 
-        <ScrollView Grid.Row="4" x:Name="LogScroll" HeightRequest="140" Margin="5">
-            <Label x:Name="LogLabel" FontSize="11" FontFamily="Monospace" LineBreakMode="WordWrap"/>
-        </ScrollView>
+        <VerticalStackLayout Grid.Row="4" x:Name="DiagnosticsPanel" IsVisible="False" Margin="10,4,10,8" Spacing="4">
+            <Label Text="診断ログ（最新60件）" FontSize="12" FontAttributes="Bold"/>
+            <ScrollView x:Name="LogScroll" HeightRequest="120">
+                <Label x:Name="LogLabel" FontSize="11" FontFamily="Monospace" LineBreakMode="WordWrap"/>
+            </ScrollView>
+        </VerticalStackLayout>
     </Grid>
 </ContentPage>

@@ -1,109 +1,247 @@
+using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
-using System;
+using Avalonia.Layout;
+using CustomRemoteKey.Native;
 
 namespace CustomRemoteKey.Behaviours.Views
 {
-    /// <summary>
-    /// ホットキーの設定UI。キーの表示名の整形もここで行う
-    /// (名前の表は <see cref="Native.VirtualKeys"/>。スクリプトの
-    ///  <c>crk.Key</c> と同じ表を引くので、呼び名が食い違わない)。
-    /// </summary>
+    /// <summary>ホットキーの物理入力と、一覧からの選択を提供する設定 UI。</summary>
     public sealed class HotKeyBehaviourView : IBehaviourView
     {
         readonly HotKeyBehaviour behaviour;
-        readonly Button settingButton = new Button();
-        readonly TextBlock keyName = new TextBlock();
+        readonly Button captureButton = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+        };
+        readonly Button pickerButton = new Button
+        {
+            Content = "⌄",
+            MinWidth = 36,
+            Padding = new Thickness(10, 0),
+        };
+        readonly ContextMenu picker = new ContextMenu();
+        readonly MenuItem modifierStatus = new MenuItem { IsEnabled = false };
 
         bool acceptingKeyInput;
+        bool pickerOpen;
+        bool draftWin;
+        bool draftCtrl;
+        bool draftShift;
+        bool draftAlt;
+        int draftKey;
+        bool draftExtended;
 
         public HotKeyBehaviourView(HotKeyBehaviour behaviour)
         {
             this.behaviour = behaviour;
 
-            settingButton.Content = "ボタンを押して設定変更";
-            settingButton.Click += (s, e) => ToggleSettingMode();
-            settingButton.Unloaded += (s, e) => ExitSettingMode();
+            captureButton.Click += (s, e) => ToggleSettingMode();
+            captureButton.Unloaded += (s, e) => ExitAllModes();
 
-            UpdateKeyName();
+            BuildPicker();
+            picker.Opened += (s, e) => BeginPickerMode();
+            picker.Closed += (s, e) => EndPickerMode();
+            pickerButton.ContextMenu = picker;
+            pickerButton.Click += (s, e) =>
+            {
+                ExitSettingMode();
+                picker.Open(pickerButton);
+            };
+
+            ToolTip.SetTip(pickerButton, "その他のキーを一覧から選択");
+            ToolTip.SetShowDelay(pickerButton, 500);
+            AutomationProperties.SetName(pickerButton, "キー一覧を開く");
+            AutomationProperties.SetName(captureButton, "キーを実際に押して設定");
+
+            UpdateDisplay();
         }
+
+        public bool IsPickerOpen => pickerOpen;
 
         public void Build(StackPanel parent)
         {
-            parent.Children.Add(settingButton);
-            parent.Children.Add(keyName);
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            row.Children.Add(captureButton);
+            Grid.SetColumn(pickerButton, 1);
+            row.Children.Add(pickerButton);
+            parent.Children.Add(row);
+        }
+
+        void BuildPicker()
+        {
+            picker.Items.Add(modifierStatus);
+            picker.Items.Add(new Separator());
+
+            foreach (var group in HotKeyCatalog.Groups)
+            {
+                var groupItem = new MenuItem { Header = group.Name };
+                foreach (var entry in group.Entries)
+                {
+                    var selected = entry;
+                    var item = new MenuItem { Header = entry.Name };
+                    item.Click += (s, e) => CommitPickerSelection(selected);
+                    groupItem.Items.Add(item);
+                }
+                picker.Items.Add(groupItem);
+            }
         }
 
         void ToggleSettingMode()
         {
-            acceptingKeyInput = !acceptingKeyInput;
-
             if (acceptingKeyInput)
             {
-                behaviour.Clear();
-                MainWindow.Instance.IsInHotKeySetting = true;
-                MainWindow.Instance.ActiveHotKeyView = this;
-                settingButton.Content = "変更中";
-            }
-            else
-            {
                 ExitSettingMode();
+                return;
             }
+
+            ResetDraft();
+            acceptingKeyInput = true;
+            MainWindow.Instance.IsInHotKeySetting = true;
+            MainWindow.Instance.ActiveHotKeyView = this;
+            UpdateDisplay();
         }
 
         void ExitSettingMode()
         {
             acceptingKeyInput = false;
-            settingButton.Content = "ボタンを押して設定変更";
             if (MainWindow.Instance != null)
-            {
                 MainWindow.Instance.IsInHotKeySetting = false;
-                if (ReferenceEquals(MainWindow.Instance.ActiveHotKeyView, this))
-                    MainWindow.Instance.ActiveHotKeyView = null;
-            }
+            UpdateDisplay();
         }
 
-        /// <summary>グローバルフックが拾ったキーを取り込む。</summary>
+        void BeginPickerMode()
+        {
+            ResetDraft();
+            pickerOpen = true;
+            MainWindow.Instance.ActiveHotKeyView = this;
+            UpdateModifierStatus();
+        }
+
+        void EndPickerMode()
+        {
+            pickerOpen = false;
+            ResetDraft();
+            if (MainWindow.Instance != null && ReferenceEquals(MainWindow.Instance.ActiveHotKeyView, this))
+                MainWindow.Instance.ActiveHotKeyView = null;
+        }
+
+        void ExitAllModes()
+        {
+            ExitSettingMode();
+            if (pickerOpen) picker.Close();
+            if (MainWindow.Instance != null && ReferenceEquals(MainWindow.Instance.ActiveHotKeyView, this))
+                MainWindow.Instance.ActiveHotKeyView = null;
+        }
+
+        void ResetDraft()
+        {
+            draftWin = draftCtrl = draftShift = draftAlt = false;
+            draftKey = 0;
+            draftExtended = false;
+        }
+
+        /// <summary>物理入力モードでグローバルフックが拾ったキーを取り込む。</summary>
         public void ApplyKeyDown(int keyCode)
         {
             if (!acceptingKeyInput) return;
 
-            if (keyCode == 160 || keyCode == 161) behaviour.HasShift = true;
-            else if (keyCode == 162 || keyCode == 163) behaviour.HasCtrl = true;
-            else if (keyCode == 164 || keyCode == 165) behaviour.HasAlt = true;
-            else if (keyCode == 91 || keyCode == 92) behaviour.HasWin = true;
-            else behaviour.Key = keyCode;
+            if (IsShift(keyCode)) draftShift = true;
+            else if (IsControl(keyCode)) draftCtrl = true;
+            else if (IsAlt(keyCode)) draftAlt = true;
+            else if (IsWin(keyCode)) draftWin = true;
+            else
+            {
+                draftKey = keyCode;
+                draftExtended = false;
+            }
 
-            UpdateKeyName();
+            UpdateDisplay();
         }
 
-        /// <summary>キーを離した時点で設定完了とする。</summary>
-        public void CompleteSetting()
+        /// <summary>主キーを離した時だけ物理入力を確定する。</summary>
+        public bool CompleteSetting(int keyCode)
         {
-            if (!acceptingKeyInput) return;
+            if (!acceptingKeyInput || draftKey == 0 || keyCode != draftKey) return false;
+            CommitDraft();
             ExitSettingMode();
+            if (MainWindow.Instance != null && ReferenceEquals(MainWindow.Instance.ActiveHotKeyView, this))
+                MainWindow.Instance.ActiveHotKeyView = null;
+            return true;
         }
 
-        void UpdateKeyName()
+        /// <summary>Flyout 中の修飾キー状態を更新する。イベント自体の抑止は MainWindow が行う。</summary>
+        public void ApplyPickerModifier(int keyCode, bool pressed)
         {
-            keyName.Text = "キー：" + Describe(behaviour);
+            if (!pickerOpen) return;
+            if (IsShift(keyCode)) draftShift = pressed;
+            else if (IsControl(keyCode)) draftCtrl = pressed;
+            else if (IsAlt(keyCode)) draftAlt = pressed;
+            else if (IsWin(keyCode)) draftWin = pressed;
+            UpdateModifierStatus();
         }
+
+        void CommitPickerSelection(HotKeyCatalog.Entry entry)
+        {
+            if (!pickerOpen) return;
+            draftKey = entry.Key;
+            draftExtended = entry.IsExtended;
+            CommitDraft();
+            UpdateDisplay();
+            MainWindow.Instance?.MarkConfigDirty();
+        }
+
+        void CommitDraft()
+        {
+            behaviour.HasWin = draftWin;
+            behaviour.HasCtrl = draftCtrl;
+            behaviour.HasShift = draftShift;
+            behaviour.HasAlt = draftAlt;
+            behaviour.Key = draftKey;
+            behaviour.IsExtendedKey = draftExtended;
+        }
+
+        void UpdateDisplay()
+        {
+            captureButton.Content = acceptingKeyInput
+                ? "入力中: " + Describe(draftWin, draftCtrl, draftShift, draftAlt, draftKey, draftExtended)
+                : Describe(behaviour);
+        }
+
+        void UpdateModifierStatus()
+        {
+            string modifiers = Describe(draftWin, draftCtrl, draftShift, draftAlt, 0, false);
+            modifierStatus.Header = modifiers == "未設定"
+                ? "修飾キーを押しながら選択できます"
+                : "現在の修飾キー: " + modifiers;
+        }
+
+        public static bool IsModifier(int keyCode) =>
+            IsShift(keyCode) || IsControl(keyCode) || IsAlt(keyCode) || IsWin(keyCode);
+
+        static bool IsShift(int keyCode) => keyCode == 0x10 || keyCode == 0xA0 || keyCode == 0xA1;
+        static bool IsControl(int keyCode) => keyCode == 0x11 || keyCode == 0xA2 || keyCode == 0xA3;
+        static bool IsAlt(int keyCode) => keyCode == 0x12 || keyCode == 0xA4 || keyCode == 0xA5;
+        static bool IsWin(int keyCode) => keyCode == 0x5B || keyCode == 0x5C;
 
         public static string Describe(HotKeyBehaviour b)
         {
             if (b == null) return "未設定";
-            if (!b.HasWin && !b.HasCtrl && !b.HasShift && !b.HasAlt && b.Key == 0)
-                return "未設定";
+            return Describe(b.HasWin, b.HasCtrl, b.HasShift, b.HasAlt, b.Key, b.IsExtendedKey);
+        }
+
+        static string Describe(bool win, bool ctrl, bool shift, bool alt, int key, bool extended)
+        {
+            if (!win && !ctrl && !shift && !alt && key == 0) return "未設定";
 
             string text = string.Empty;
-            if (b.HasWin) text += "Win + ";
-            if (b.HasCtrl) text += "Control + ";
-            if (b.HasShift) text += "Shift + ";
-            if (b.HasAlt) text += "Alt + ";
-
-            if (b.Key != 0)
-            {
-                text += Native.VirtualKeys.Name(b.Key);
-            }
+            if (win) text += "Win + ";
+            if (ctrl) text += "Ctrl + ";
+            if (shift) text += "Shift + ";
+            if (alt) text += "Alt + ";
+            if (key != 0)
+                text += extended && key == 0x0D ? "NumPad Enter" : VirtualKeys.Name(key);
 
             return text.TrimEnd(' ', '+');
         }

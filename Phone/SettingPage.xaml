@@ -3,7 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
              x:Class="Phone.SettingPage"
              Appearing="ContentPage_Appearing" Disappearing="ContentPage_Disappearing"
-             Title="Setting">
+             Title="設定">
     <ScrollView>
         <VerticalStackLayout Spacing="12" Margin="20">
 
@@ -20,8 +20,18 @@
 
             <BoxView HeightRequest="1" Opacity="0.2" Margin="0,12"/>
 
-            <Label x:Name="DeviceName" FontSize="12"/>
-            <Label x:Name="UserName" FontSize="12"/>
+            <Label Text="表示" FontAttributes="Bold" FontSize="16"/>
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <Label Text="診断表示" VerticalOptions="Center"/>
+                <Switch x:Name="DiagnosticsSwitch" Grid.Column="1" Toggled="DiagnosticsSwitch_Toggled"
+                        SemanticProperties.Description="診断表示の切り替え"/>
+            </Grid>
+            <Label Text="通信ログ、未設定ボタンの内部番号、端末情報を表示します。接続の調査が必要なときに有効にしてください。"
+                   FontSize="12" Opacity="0.7"/>
+            <VerticalStackLayout x:Name="DeviceDetails" IsVisible="False" Spacing="8">
+                <Label x:Name="DeviceName" FontSize="12"/>
+                <Label x:Name="UserName" FontSize="12"/>
+            </VerticalStackLayout>
         </VerticalStackLayout>
     </ScrollView>
 </ContentPage>

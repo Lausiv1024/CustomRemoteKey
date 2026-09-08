@@ -90,6 +90,7 @@ namespace Phone
 
         readonly BleCentral _ble = new();
         readonly List<string> _logLines = new();
+        bool _showDiagnostics;
 
         /// <summary>ペアリング画面 (QRReading) から使う。</summary>
         internal BleCentral Ble => _ble;
@@ -131,6 +132,10 @@ namespace Phone
         /// 受け取ると、走っている接続の裏でもう 1 本接続を始めてしまう。
         /// </summary>
         bool _connecting;
+        bool _loadingConnection = true;
+        bool _manualConnection;
+
+        bool ConnectionBusy => _loadingConnection || _manualConnection || _connecting;
 
         // PC から届いたボタンラベル。プロファイルを切り替えても正しく出せるよう保持する。
         readonly Dictionary<(int Profile, int ButtonId), string> _labels = new();
@@ -140,6 +145,7 @@ namespace Phone
         public MainPage()
         {
             InitializeComponent();
+            _showDiagnostics = DisplaySettings.ShowDiagnostics;
 
             for (int i = 0; i < ProfileCount; i++)
             {
@@ -153,12 +159,14 @@ namespace Phone
             }
 
             BuildDeck(DefaultCols, DefaultRows);
+            RefreshProfileSelection();
 
             _sliderTimer = Dispatcher.CreateTimer();
             _sliderTimer.Interval = TimeSpan.FromMilliseconds(SliderSendIntervalMs);
             _sliderTimer.Tick += OnSliderTick;
 
             _ble.Log += AppendLog;
+            _ble.ConnectionStateChanged += () => MainThread.BeginInvokeOnMainThread(UpdateConnectionState);
             _ble.StateReceived += OnStateReceived;
             _ble.Disconnected += OnBleDisconnected;
 
@@ -210,7 +218,7 @@ namespace Phone
             {
                 var button = new Button();
 
-                button.Text = i.ToString();
+                button.Text = _showDiagnostics ? i.ToString() : "";
                 button.Margin = new Thickness(6);
                 button.Released += ControlButtonUp;
                 button.Pressed += ControlButtonDown;
@@ -547,8 +555,8 @@ namespace Phone
             var button = GetControlButtonById(buttonId);
             if (button == null) return;
 
-            // ラベル未設定のボタンは、デバッグしやすいよう通し番号を出しておく
-            button.Text = string.IsNullOrEmpty(label) ? buttonId.ToString() : label;
+            button.Text = string.IsNullOrEmpty(label)
+                ? (_showDiagnostics ? buttonId.ToString() : "") : label;
         }
 
         /// <summary>プロファイル切り替え時に、そのプロファイルのラベルを貼り直す。</summary>
@@ -567,9 +575,11 @@ namespace Phone
             {
                 _logLines.Add($"{DateTime.Now:HH:mm:ss.fff} {message}");
                 if (_logLines.Count > 60) _logLines.RemoveRange(0, _logLines.Count - 60);
-                LogLabel.Text = string.Join("\n", _logLines);
-                LogScroll.ScrollToAsync(0, LogLabel.Height, false);
-                UpdateConnectionState();
+                if (_showDiagnostics)
+                {
+                    LogLabel.Text = string.Join("\n", _logLines);
+                    _ = LogScroll.ScrollToAsync(0, LogLabel.Height, false);
+                }
             });
         }
 
@@ -580,19 +590,39 @@ namespace Phone
             string name = _pairedPc?.Name;
             if (string.IsNullOrWhiteSpace(name)) name = "PC";
 
-            if (_ble.IsConnected)
+            if (_loadingConnection)
+                ConnectionState.Text = "接続先を読み込んでいます…";
+            else if (_connecting)
+                ConnectionState.Text = _ble.IsConnected ? $"認証中 ({name})" : $"接続中 ({name})";
+            else if (_ble.IsConnected)
                 ConnectionState.Text = _ble.IsAuthenticated ? $"接続済み ({name})" : $"接続済み ({name} / 未認証)";
             else if (_pairedPc is null)
                 ConnectionState.Text = "未接続 (未ペアリング)";
             else
                 ConnectionState.Text = $"未接続 ({name})";
 
-            ConnectButton.Text = _ble.IsConnected ? "切断" : "接続";
+            ConnectButton.IsEnabled = !ConnectionBusy;
+            ConnectButton.Text = _loadingConnection ? "準備中…"
+                : _connecting ? "接続中…"
+                : _manualConnection ? "処理中…"
+                : _reconnect is not null ? "自動接続を停止"
+                : _ble.IsConnected ? "切断" : "接続";
         }
 
         private async void ConnectButton_Clicked(object sender, EventArgs e)
         {
-            ConnectButton.IsEnabled = false;
+            // 見た目の無効化だけでなく、キュー済みのクリックも入口で拒否する。
+            if (ConnectionBusy) return;
+            if (_reconnect is not null)
+            {
+                _wantConnection = false;
+                _userDisconnected = true;
+                StopAutoReconnect();
+                return;
+            }
+            _manualConnection = true;
+            bool retryAutomatically = false;
+            UpdateConnectionState();
             try
             {
                 if (_ble.IsConnected)
@@ -609,18 +639,21 @@ namespace Phone
                     if (!await BlePermissions.RequestAsync())
                     {
                         AppendLog("BLE の権限が許可されませんでした。");
+                        await DisplayAlertAsync("Bluetoothの権限が必要です",
+                            "PCに接続するには、端末の設定でBluetoothまたは付近のデバイスへのアクセスを許可してください。", "OK");
                         return;
                     }
                     _wantConnection = true;
                     _userDisconnected = false;
 
                     _connecting = true;
+                    UpdateConnectionState();
                     bool connected;
                     try { connected = await _ble.ConnectAsync(_pairedPc); }
                     finally { _connecting = false; }
 
                     // 押して駄目だったときも、そのまま粘る。
-                    if (!connected) StartAutoReconnect();
+                    retryAutomatically = !connected;
 
                     if (connected)
                     {
@@ -636,7 +669,8 @@ namespace Phone
             }
             finally
             {
-                ConnectButton.IsEnabled = true;
+                _manualConnection = false;
+                if (retryAutomatically) StartAutoReconnect();
                 UpdateConnectionState();
             }
         }
@@ -671,6 +705,7 @@ namespace Phone
         void SwitchProfile(int profile)
         {
             ProfileMode = profile;
+            RefreshProfileSelection();
 
             // 押しっぱなしのまま面が変わると release が別の面へ飛ぶ。
             // BuildDeck はサイズが同じなら組み直さない = release もしないので、
@@ -682,6 +717,25 @@ namespace Phone
 
             // 面ごとにグリッドサイズが違うことがあるので、ラベルだけでなく形も貼り直す。
             ApplyLayoutForCurrentProfile();
+        }
+
+        void RefreshProfileSelection()
+        {
+            foreach (var button in ProfileSelect.Children.OfType<Button>())
+            {
+                bool selected = Grid.GetColumn(button) == ProfileMode;
+                button.BorderWidth = selected ? 3 : 0;
+                button.BorderColor = (Color)Application.Current.Resources["Cyan100Accent"];
+                button.SetAppThemeColor(Button.BackgroundColorProperty,
+                    (Color)Application.Current.Resources[selected ? "Primary" : "Secondary"],
+                    (Color)Application.Current.Resources[selected ? "White" : "Gray600"]);
+                button.SetAppThemeColor(Button.TextColorProperty,
+                    (Color)Application.Current.Resources[selected ? "White" : "Primary"],
+                    (Color)Application.Current.Resources[selected ? "Primary" : "White"]);
+                button.FontAttributes = selected ? FontAttributes.Bold : FontAttributes.None;
+                SemanticProperties.SetDescription(button,
+                    $"プロファイル {Grid.GetColumn(button) + 1}{(selected ? "、選択中" : "")}");
+            }
         }
 
         private async void ControlButtonDown(object sender, EventArgs e)
@@ -746,23 +800,29 @@ namespace Phone
 
         private async void ContentPage_Appearing(object sender, EventArgs e)
         {
-            DeviceDisplay.Current.KeepScreenOn = true;
+            _loadingConnection = true;
             UpdateConnectionState();
-
-            // ペアリングや PC の切り替えから戻ってきた直後も拾えるよう、
-            // 表示のたびに読み直す。
-            _pairedPc = await PairingStore.LoadSelectedAsync();
-
-            // 設定画面でつなぐ相手を変えたのに、繋ぎっぱなしだと前の PC を
-            // 操作し続けてしまう。相手が変わっていたら先に切る。
-            if (_ble.IsConnected && _ble.ConnectedAddress != _pairedPc?.BleAddress)
+            try
             {
-                AppendLog("つなぐ相手が変わったので切断します。");
-                await _ble.DisconnectAsync();
+                _showDiagnostics = DisplaySettings.ShowDiagnostics;
+                DiagnosticsPanel.IsVisible = _showDiagnostics;
+                LogLabel.Text = _showDiagnostics ? string.Join("\n", _logLines) : "";
+                RefreshLabels();
+                DeviceDisplay.Current.KeepScreenOn = true;
+
+                // 設定から戻ったときにも接続先を読み直す。
+                _pairedPc = await PairingStore.LoadSelectedAsync();
+                if (_ble.IsConnected && _ble.ConnectedAddress != _pairedPc?.BleAddress)
+                {
+                    AppendLog("つなぐ相手が変わったので切断します。");
+                    await _ble.DisconnectAsync();
+                }
             }
-
-            UpdateConnectionState();
-
+            finally
+            {
+                _loadingConnection = false;
+                UpdateConnectionState();
+            }
             // Phase 6g: ペアリング済みなら押さずに繋ぐ。
             if (_pairedPc is not null && !_ble.IsConnected && !_userDisconnected)
             {
@@ -793,18 +853,19 @@ namespace Phone
         {
             if (!_wantConnection || _pairedPc is null) return;
             if (_reconnect is not null) return;
-            if (_connecting) return;
+            if (ConnectionBusy) return;
             if (_ble.IsConnected) return;
 
             var cts = new CancellationTokenSource();
             _reconnect = cts;
+            UpdateConnectionState();
             _ = ReconnectLoopAsync(cts);
         }
 
         void StopAutoReconnect()
         {
             _reconnect?.Cancel();
-            _reconnect = null;
+            // 終了するまでは所有権を残し、新しい接続処理を重ねない。
         }
 
         async Task ReconnectLoopAsync(CancellationTokenSource cts)
@@ -825,15 +886,20 @@ namespace Phone
                     AppendLog($"自動接続を試します ({attempt + 1} 回目)。");
 
                     _connecting = true;
-                    bool ok;
-                    try { ok = await _ble.ConnectAsync(_pairedPc, ct: ct, allowSlowScan: false); }
-                    finally { _connecting = false; }
-
-                    if (ok)
+                    UpdateConnectionState();
+                    try
                     {
-                        // 6f と同じ理由で、繋がったら今の面を名乗る。
-                        await _ble.SendProfileChangeAsync(ProfileMode);
-                        return;
+                        if (await _ble.ConnectAsync(_pairedPc, ct: ct, allowSlowScan: false))
+                        {
+                            // 初期同期が終わるまで接続操作を受け付けない。
+                            await _ble.SendProfileChangeAsync(ProfileMode);
+                            return;
+                        }
+                    }
+                    finally
+                    {
+                        _connecting = false;
+                        UpdateConnectionState();
                     }
                 }
             }
@@ -848,6 +914,7 @@ namespace Phone
             finally
             {
                 if (ReferenceEquals(_reconnect, cts)) _reconnect = null;
+                cts.Dispose();
                 MainThread.BeginInvokeOnMainThread(UpdateConnectionState);
             }
         }

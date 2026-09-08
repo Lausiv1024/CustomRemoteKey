@@ -11,6 +11,14 @@ public partial class SettingPage : ContentPage
     public SettingPage()
     {
         InitializeComponent();
+        DiagnosticsSwitch.IsToggled = DisplaySettings.ShowDiagnostics;
+        DeviceDetails.IsVisible = DisplaySettings.ShowDiagnostics;
+    }
+
+    private void DiagnosticsSwitch_Toggled(object sender, ToggledEventArgs e)
+    {
+        DisplaySettings.ShowDiagnostics = e.Value;
+        DeviceDetails.IsVisible = e.Value;
     }
 
     private async void Button_Clicked(object sender, EventArgs e)
@@ -135,8 +143,8 @@ public partial class SettingPage : ContentPage
 
     private void ContentPage_Appearing(object sender, EventArgs e)
     {
-        DeviceName.Text = "このデバイスの名前(Model)\n" + DeviceInfo.Current.Model;
-        UserName.Text = "Manufacturer\n" + DeviceInfo.Current.Manufacturer;
+        DeviceName.Text = "端末モデル: " + DeviceInfo.Current.Model;
+        UserName.Text = "メーカー: " + DeviceInfo.Current.Manufacturer;
         BuildPcList();
     }
 

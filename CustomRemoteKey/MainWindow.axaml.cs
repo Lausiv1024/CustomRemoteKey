@@ -43,6 +43,10 @@ namespace CustomRemoteKey
         /// <summary>キー設定中の View。グローバルフックが拾ったキーをここへ流す。</summary>
         internal HotKeyBehaviourView ActiveHotKeyView { get; set; }
 
+        // アプリ側で捨てた KeyDown の KeyUp も必ず捨てる。Flyout を選択した瞬間に
+        // 設定モードが閉じても、Ctrl/Alt/Win の KeyUp だけが OS に漏れないようにする。
+        readonly SuppressedKeyTracker suppressedHookKeys = new SuppressedKeyTracker();
+
         ProfileConfig CurrentProfile =>
             currentDevice != null && currentProfileMode < currentDevice.Profiles.Count
                 ? currentDevice.Profiles[currentProfileMode]
@@ -770,17 +774,38 @@ namespace CustomRemoteKey
 
         private void Hook_KeyDownEvent(object sender, KeyboardHook.KeyEventArg e)
         {
-            e.TrashInput = IsInHotKeySetting;
             if (IsInHotKeySetting)
+            {
+                e.TrashInput = true;
+                suppressedHookKeys.Add(e.KeyCode);
                 ActiveHotKeyView?.ApplyKeyDown(e.KeyCode);
+                return;
+            }
+
+            if (ActiveHotKeyView?.IsPickerOpen == true && HotKeyBehaviourView.IsModifier(e.KeyCode))
+            {
+                e.TrashInput = true;
+                suppressedHookKeys.Add(e.KeyCode);
+                ActiveHotKeyView.ApplyPickerModifier(e.KeyCode, true);
+            }
         }
 
         private void Hook_KeyUpEvent(object sender, KeyboardHook.KeyEventArg e)
         {
-            if (!IsInHotKeySetting) return;
-            ActiveHotKeyView?.CompleteSetting();
-            IsInHotKeySetting = false;
-            MarkConfigDirty();
+            bool wasSuppressed = suppressedHookKeys.RemoveKeyUp(e.KeyCode);
+            if (wasSuppressed) e.TrashInput = true;
+
+            var activeView = ActiveHotKeyView;
+            if (IsInHotKeySetting)
+            {
+                if (activeView?.CompleteSetting(e.KeyCode) == true)
+                    MarkConfigDirty();
+                return;
+            }
+
+            if (wasSuppressed && activeView?.IsPickerOpen == true &&
+                HotKeyBehaviourView.IsModifier(e.KeyCode))
+                activeView.ApplyPickerModifier(e.KeyCode, false);
         }
 
         // ------------------------------------------------------------------

@@ -130,6 +130,7 @@ internal sealed class BleCentral
     public bool IsAuthenticated => _sessionKey is not null;
 
     public event Action<string> Log;
+    public event Action ConnectionStateChanged;
     public event Action<byte[]> StateReceived;
 
     /// <summary>
@@ -203,7 +204,12 @@ internal sealed class BleCentral
     {
         bleAddress ??= pc?.BleAddress;
 
-        if (IsConnected) return true;
+        if (IsConnected)
+        {
+            if (pc is null || (IsAuthenticated && ConnectedAddress == bleAddress)) return true;
+            // GATT 接続だけが残った場合も認証を飛ばさず、接続からやり直す。
+            await DisconnectAsync();
+        }
 
         if (!_ble.IsAvailable)
         {
@@ -240,14 +246,15 @@ internal sealed class BleCentral
             return false;
         }
 
-        _paired = pc;
-        ConnectedAddress = bleAddress;
-
         // PC 側アプリが再起動すると GATT のハンドルが変わる。Android は古いハンドルを
         // キャッシュしており、そのまま繋ぐと読み書きが黙って捨てられる (時々出る
         // 「サービスなし」も同じ原因)。1度目で駄目ならキャッシュを捨てて張り直す。
         for (int attempt = 1; attempt <= 2; attempt++)
         {
+            ct.ThrowIfCancellationRequested();
+            // 前回の切断で接続先情報が消えるため、試行ごとに設定する。
+            _paired = pc;
+            ConnectedAddress = bleAddress;
             _protocolMismatch = false;
             if (await TryEstablishAsync(device, ct)) return true;
 
@@ -379,6 +386,7 @@ internal sealed class BleCentral
 
             // ACK を待たない。取りこぼしよりレイテンシを優先する。
             _control.WriteType = CharacteristicWriteType.WithoutResponse;
+            ConnectionStateChanged?.Invoke();
 
             _state.ValueUpdated += OnStateUpdated;
             await _state.StartUpdatesAsync(ct);
@@ -410,11 +418,15 @@ internal sealed class BleCentral
             }
 
             // Phase 5c: ここから先の Control は認証済みでないと PC に捨てられる。
-            // 失敗しても接続自体は残す。ペアリングし直す導線 (QR) が同じ接続を使うため。
+            // QR 登録中だけ未認証接続を許す。登録済みPCの認証失敗は再接続の対象。
             if (_paired is null)
                 Report("ペアリング情報がありません。PC の「デバイスの追加」から登録してください。");
             else if (!await EstablishSessionAsync(_paired, ct))
-                Report("セッションを確立できませんでした。ボタン操作は PC に無視されます。");
+            {
+                Report("認証できませんでした。接続をやり直します。");
+                await DisconnectAsync();
+                return false;
+            }
 
             _keepalive = new System.Threading.Timer(
                 OnKeepaliveTick, null, KeepaliveInterval, KeepaliveInterval);
@@ -858,8 +870,6 @@ internal sealed class BleCentral
         var data = e.Characteristic.Value;
         if (data is null || data.Length == 0) return;
 
-        Report($"Auth 受信: {Convert.ToHexString(data)}");
-
         var waiter = Volatile.Read(ref _authWaiter);
         if (waiter is null) return;
 
@@ -869,6 +879,8 @@ internal sealed class BleCentral
 
         Interlocked.CompareExchange(ref _authWaiter, null, waiter);
         waiter.Completion.TrySetResult(data);
+        // 診断表示より先に待機中の認証処理へ応答を渡す。
+        Report($"Auth 受信: {Convert.ToHexString(data)}");
     }
 
     /// <summary>
@@ -884,11 +896,10 @@ internal sealed class BleCentral
         {
             // 認証のやり取りは取りこぼすと詰まるので、ACK を待つ書き込みにする
             _auth.WriteType = CharacteristicWriteType.Default;
-            await _auth.WriteAsync(request, ct);
-
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            return await waiter.Completion.Task.WaitAsync(timeout.Token);
+            var auth = _auth;
+            return await AuthExchange.RunAsync(
+                async token => { await auth.WriteAsync(request, token); },
+                waiter.Completion.Task, TimeSpan.FromSeconds(15), ct);
         }
         finally
         {
@@ -1037,6 +1048,7 @@ internal sealed class BleCentral
 
             _sessionKey = sessionKey;
             sessionKey = null;   // 下の finally で消さない
+            ConnectionStateChanged?.Invoke();
             Report("セッションを確立しました。");
             return true;
         }
@@ -1316,7 +1328,8 @@ internal sealed class BleCentral
         _auth = null;
         _device = null;
 
-        // UI を未接続に戻す。異常切断でもここを必ず通る。
+        // 状態通知は診断ログの購読・表示に依存させない。
+        ConnectionStateChanged?.Invoke();
         Log?.Invoke("未接続になりました。");
     }
 }

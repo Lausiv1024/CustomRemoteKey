@@ -1,6 +1,7 @@
 using CustomRemoteKey.Model;
 using CustomRemoteKey.Behaviours;
 using CustomRemoteKey.Ble;
+using CustomRemoteKey.Native;
 using PC = CustomRemoteKey.Ble.Security.CrkCrypto;
 using Mobile = Phone.Ble.Security.CrkCrypto;
 
@@ -18,6 +19,35 @@ Test("migration: original column count before clamping", () => {
  Check(p.FindAt(8,0)?.Label=="outside" && p.FindAt(0,1)?.Label=="next row","coordinates shifted");
  Check(p.FindAt(0,0)?.Behaviour is HotKeyBehaviour h && h.Key==65,"behaviour lost");
  Check(p.Buttons.Count==3 && c.Devices[0].Profiles.Count==6,"empty removal and profile fill");
+});
+Test("hotkey catalog: function, numpad enter and media keys are available", () => {
+ var entries=HotKeyCatalog.Groups.SelectMany(group=>group.Entries).ToList();
+ Check(entries.Any(x=>x.Name=="F13" && x.Key==0x7C),"F13 missing");
+ Check(entries.Any(x=>x.Name=="NumPad 0" && x.Key==0x60),"numpad missing");
+ Check(entries.Any(x=>x.Name=="NumPad Enter" && x.Key==0x0D && x.IsExtended),"numpad enter missing");
+ Check(entries.Any(x=>x.Key==0xB3),"play/pause missing");
+});
+Test("hotkey catalog: toggle-like media keys do not repeat", () => {
+ foreach(var keyCode in new[]{0xAD,0xB0,0xB1,0xB2,0xB3})
+  Check(!HotKeyCatalog.IsRepeatable(keyCode),"media key repeats: "+keyCode);
+ Check(HotKeyCatalog.IsRepeatable(0xAE) && HotKeyCatalog.IsRepeatable(0xAF),"volume should repeat");
+ Check(HotKeyCatalog.IsRepeatable(0x7C),"F13 should repeat");
+});
+Test("hotkey: extended key survives serialization and old config defaults to false", () => {
+ var extended=new HotKeyBehaviour { HasCtrl=true, Key=0x0D, IsExtendedKey=true };
+ var json=System.Text.Json.JsonSerializer.Serialize(extended);
+ var restored=System.Text.Json.JsonSerializer.Deserialize<HotKeyBehaviour>(json);
+ Check(restored.HasCtrl && restored.Key==0x0D && restored.IsExtendedKey,"extended key lost");
+ var legacy=System.Text.Json.JsonSerializer.Deserialize<HotKeyBehaviour>("{\"Key\":13}");
+ Check(!legacy.IsExtendedKey,"legacy extended default changed");
+});
+Test("hotkey hook: suppressed modifier key-up remains suppressed after picker closes", () => {
+ var suppressed=new SuppressedKeyTracker();
+ suppressed.Add(0x11);
+ Check(suppressed.RemoveKeyUp(0xA2),"generic/sided Ctrl did not match");
+ Check(!suppressed.RemoveKeyUp(0xA2),"Ctrl key-up was suppressed twice");
+ suppressed.Add(0xA4); suppressed.Add(0xA5);
+ Check(suppressed.RemoveKeyUp(0xA4) && suppressed.RemoveKeyUp(0xA5),"left/right Alt were not independent");
 });
 Test("migration: shrink and expand preserves hidden assignments", () => {
  var p=Legacy().Devices[0].Profiles[0]; p.Cols=2; p.EnsureSize(10,10);
