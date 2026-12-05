@@ -147,6 +147,10 @@ namespace Phone
         bool _loadingConnection = true;
         bool _manualConnection;
 
+        // Bluetooth がオフの間、画面へ戻るたびに OS の確認を重ねない。
+        // オンになったことを確認できたら戻し、次にオフになった際は再度案内する。
+        bool _bluetoothEnableRequested;
+
         bool ConnectionBusy => _loadingConnection || _manualConnection || _connecting;
 
         // PC から届いたボタンラベル。プロファイルを切り替えても正しく出せるよう保持する。
@@ -899,6 +903,16 @@ namespace Phone
                 LogLabel.Text = _showDiagnostics ? string.Join("\n", _logLines) : "";
                 RefreshLabels();
                 DeviceDisplay.Current.KeepScreenOn = true;
+
+                if (BluetoothPowerPrompt.IsOn)
+                {
+                    _bluetoothEnableRequested = false;
+                }
+                else if (!_bluetoothEnableRequested)
+                {
+                    _bluetoothEnableRequested =
+                        await BluetoothPowerPrompt.EnsureRequestedAsync(this);
+                }
 
                 // 設定から戻ったときにも接続先を読み直す。
                 _pairedPc = await PairingStore.LoadSelectedAsync();
