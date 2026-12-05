@@ -77,19 +77,20 @@ namespace CustomRemoteKey.Native
 
         public IntPtr HookProcedure(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            int ignoreInput = 0;
+            bool trash = false;
             if (nCode >= 0 && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
             {
                 var kb = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                var vkCode = (int)kb.vkCode;
-                if (OnKeyDownEvent(vkCode)) ignoreInput = 1;
+                trash = OnKeyDownEvent((int)kb.vkCode);
             } else if (nCode >= 0 && (wParam == (IntPtr)WM_KEYUP || wParam == (IntPtr)WM_SYSKEYUP))
             {
+                // KeyUp も捨てる。捨てた KeyDown の KeyUp だけがアプリに届くと、
+                // フォーカス中のボタンが Space の KeyUp をクリックとして扱ってしまう。
                 var kb = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                var vkCode = (int)kb.vkCode;
-                OnKeyUpEvent(vkCode);
+                trash = OnKeyUpEvent((int)kb.vkCode);
             }
-            return (IntPtr) ignoreInput;
+            if (trash) return (IntPtr)1;
+            return CallNextHookEx(hookId, nCode, wParam, lParam);
         }
 
         public delegate void KeyEventHandler(object sender, KeyEventArg e);
@@ -102,9 +103,11 @@ namespace CustomRemoteKey.Native
             KeyDownEvent?.Invoke(this, e);
             return e.TrashInput;
         }
-        protected void OnKeyUpEvent(int keyCode)
+        protected bool OnKeyUpEvent(int keyCode)
         {
-            KeyUpEvent?.Invoke(this, new KeyEventArg(keyCode));
+            KeyEventArg e = new KeyEventArg(keyCode);
+            KeyUpEvent?.Invoke(this, e);
+            return e.TrashInput;
         }
 
         public class KeyEventArg : EventArgs

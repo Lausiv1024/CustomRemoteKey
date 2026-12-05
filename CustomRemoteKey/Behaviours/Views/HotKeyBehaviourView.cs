@@ -14,12 +14,18 @@ namespace CustomRemoteKey.Behaviours.Views
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Center,
         };
         readonly Button pickerButton = new Button
         {
             Content = "⌄",
             MinWidth = 36,
             Padding = new Thickness(10, 0),
+            Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
         };
         readonly ContextMenu picker = new ContextMenu();
         readonly MenuItem modifierStatus = new MenuItem { IsEnabled = false };

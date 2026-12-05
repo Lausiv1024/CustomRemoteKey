@@ -84,6 +84,8 @@ namespace CustomRemoteKey.Behaviours.Views
                 MainWindow.Instance?.MarkConfigDirty();
             };
 
+            source.ContextMenu = BuildContextMenu();
+
             // 打ち終わった時点で組んでおく。押した瞬間にコンパイルさせないため、
             // そしてエラーに早く気づかせるため。
             source.LostFocus += async (s, e) => await CheckAsync();
@@ -169,6 +171,54 @@ namespace CustomRemoteKey.Behaviours.Views
                 // 補完が無くても打てる。エディタごと使えなくする理由はない。
                 Console.WriteLine("エディタの補完を用意できませんでした: {0}", ex.Message);
             }
+        }
+
+        /// <summary>
+        /// 右クリックのメニュー。**RoslynPad が付けるものは差し替える。**
+        ///
+        /// <para>RoslynPad は <c>Command</c> だけ指定した <see cref="MenuItem"/> を
+        /// 3 つ (切り取り / コピー / 貼り付け) 付けてくる。WPF ならコマンド名が
+        /// 見出しになるが、Avalonia はそうしないので<b>文字の無い箱が 3 つ並ぶ</b>
+        /// (実機で踏んだ)。見出しを自前で持ったものに置き換える。</para>
+        /// </summary>
+        ContextMenu BuildContextMenu()
+        {
+            var undo = MenuItemFor("元に戻す", "Ctrl+Z", () => source.Undo());
+            var redo = MenuItemFor("やり直し", "Ctrl+Y", () => source.Redo());
+            var cut = MenuItemFor("切り取り", "Ctrl+X", () => source.Cut());
+            var copy = MenuItemFor("コピー", "Ctrl+C", () => source.Copy());
+            var paste = MenuItemFor("貼り付け", "Ctrl+V", () => source.Paste());
+            var selectAll = MenuItemFor("すべて選択", "Ctrl+A", () => source.SelectAll());
+
+            var menu = new ContextMenu
+            {
+                ItemsSource = new Control[] { undo, redo, new Separator(), cut, copy, paste, new Separator(), selectAll },
+            };
+
+            // 使えないものは開くたびに灰色にする (読み取り専用のときの切り取りなど)。
+            menu.Opening += (s, e) =>
+            {
+                undo.IsEnabled = source.CanUndo;
+                redo.IsEnabled = source.CanRedo;
+                cut.IsEnabled = source.CanCut;
+                copy.IsEnabled = source.CanCopy;
+                paste.IsEnabled = source.CanPaste;
+                selectAll.IsEnabled = source.CanSelectAll;
+            };
+
+            return menu;
+        }
+
+        static MenuItem MenuItemFor(string header, string gesture, Action action)
+        {
+            var item = new MenuItem
+            {
+                Header = header,
+                // 表示だけ。キー操作そのものはエディタが受け持っている。
+                InputGesture = Avalonia.Input.KeyGesture.Parse(gesture),
+            };
+            item.Click += (s, e) => action();
+            return item;
         }
 
         void CloseDocument()
