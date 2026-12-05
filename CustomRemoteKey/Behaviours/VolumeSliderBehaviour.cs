@@ -37,8 +37,7 @@ namespace CustomRemoteKey.Behaviours
 
         /// <summary>
         /// 相対値。今の音量に差分を足す。
-        /// 送られてくる delta は ±100 なので、そのままだと 1 フレームで
-        /// 4 割動いてしまう。<see cref="DeltaScale"/> で落とす。
+        /// delta は Protocol v4 の相対ノッチ数。1ノッチを音量1%として扱う。
         /// </summary>
         public override void OnDelta(sbyte delta)
         {
@@ -53,10 +52,8 @@ namespace CustomRemoteKey.Behaviours
         /// <summary>
         /// 相対値 1 あたりの音量の変化。
         ///
-        /// スマホは最大 30回/秒 で ±100 を送ってくるので、目一杯倒したときに
-        /// 「0 から 100% まで約 1 秒」になるようにしてある
-        /// (100 × 30 × 0.00033 ≒ 1.0/秒)。
+        /// 30Hzの入力でも操作しやすい初期感度。
         /// </summary>
-        const float DeltaScale = 0.00033f;
+        const float DeltaScale = 0.01f;
     }
 }

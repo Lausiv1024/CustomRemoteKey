@@ -150,9 +150,7 @@ namespace CustomRemoteKey.Ble
 
         /// <summary>
         /// スライダーの相対値 (Phone -> PC)。[0x04][profile][sliderId][delta int8]
-        ///
-        /// **取りこぼすとズレがそのまま残る** (絶対値と違って自己修復しない)。
-        /// 1 回の delta を大きくしすぎないこと。
+        /// delta はジェスチャー中の相対ノッチ差分 (10dp=1ノッチ)。
         /// </summary>
         public const byte OpAnalogDelta = 0x04;
 
@@ -220,13 +218,16 @@ namespace CustomRemoteKey.Ble
         /// スマホは読んだ版がこれと違えば接続を中止する。黙って解釈すると
         /// PC 名がずれて化けるだけで、原因が分からなくなる。
         ///
+        /// 4: 相対値 (0x04) の delta の意味を変えた。中央からの振れ量 (ジョグの速さ) から、
+        ///    タッチ開始点からの移動ノッチ数の差分 (10dp = 1 ノッチ) になった。
+        ///    同じバイト列でも解釈が違うので、v3 と混ぜてはいけない。
         /// 3: State に生存通知 (0x17) を足した。これが来ないとスマホは
         ///    12 秒で切るので、送らない PC に繋がせてはいけない。
         /// 2: Info からプロファイルごとのグリッドサイズを外した。
         ///    デバイスに依らない値だけを載せる形にしたため。
         /// 1: 最初の版。
         /// </summary>
-        public const int ProtocolVersion = 3;
+        public const int ProtocolVersion = 4;
 
         /// <summary>
         /// ラベルの最大バイト数。ボタンの見出しとして読める長さの上限であって、

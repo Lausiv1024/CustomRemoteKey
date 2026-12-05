@@ -4,6 +4,7 @@
   <ImplicitUsings>enable</ImplicitUsings><AssemblyName>CoreRegression</AssemblyName>
  </PropertyGroup>
  <ItemGroup>
+  <Compile Include="../../Phone/SliderGestureMath.cs" Link="PhoneSliderGestureMath.cs" />
   <ProjectReference Include="../../CustomRemoteKey/Desktop.csproj" />
   <Compile Include="../../Phone/Ble/Security/CrkCrypto.cs" Link="PhoneCrypto.cs" />
   <None Update="Fixtures/**" CopyToOutputDirectory="PreserveNewest" />

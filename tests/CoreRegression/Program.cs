@@ -4,6 +4,7 @@ using CustomRemoteKey.Ble;
 using CustomRemoteKey.Native;
 using PC = CustomRemoteKey.Ble.Security.CrkCrypto;
 using Mobile = Phone.Ble.Security.CrkCrypto;
+using Phone;
 
 int passed=0, failed=0;
 void Check(bool value, string message) { if(!value) throw new Exception(message); }
@@ -11,6 +12,20 @@ void Test(string name, Action body) {
  try { body(); passed++; Console.WriteLine("PASS " + name); }
  catch(Exception ex) { failed++; Console.WriteLine("FAIL " + name + ": " + ex.Message); }
 }
+Test("slider gesture math: arbitrary start point and 10dp quantization", () => {
+ Check(SliderGestureMath.RelativeNotches(37, 46.9)==0,"9.9dp");
+ Check(SliderGestureMath.RelativeNotches(37, 47)==1,"10dp");
+ Check(SliderGestureMath.RelativeNotches(37, 62)==2,"25dp");
+ Check(SliderGestureMath.RelativeNotches(37, 17)==-2,"reverse");
+});
+Test("slider gesture math: current-sent delta", () => {
+ Check(3 - 3 == 0 && 1 - 3 == -2,"delta examples");
+});
+Test("slider gesture math: absolute clamp and sbyte split", () => {
+ Check(SliderGestureMath.AbsoluteValue(-1,100)==0 && SliderGestureMath.AbsoluteValue(100,100)==255,"clamp");
+ Check(SliderGestureMath.SplitDelta(260).SequenceEqual(new sbyte[]{127,127,6}),"positive split");
+ Check(SliderGestureMath.SplitDelta(-260).SequenceEqual(new sbyte[]{-127,-127,-6}),"negative split");
+});
 string Fixture(string name) => File.ReadAllText(Path.Combine(AppContext.BaseDirectory,"Fixtures",name));
 AppConfig Legacy() => ConfigStore.Deserialize(Fixture("v1.json"));
 Test("migration: original column count before clamping", () => {

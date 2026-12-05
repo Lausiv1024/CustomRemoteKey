@@ -81,7 +81,7 @@ dotnet build Phone/Phone.csproj -f net10.0-ios
 pwsh -File tests/Run-Regression.ps1
 ```
 
-現在の検証記録では、保存・終了判断 21 ケースと、通信・押下状態・設定移行・入力同期 31 ケースの計 52 ケースが成功しています。詳細は [回帰テストの説明](tests/CoreRegression/README.md) と [保存テストの説明](tests/ConfigPersistence/README.md) を参照してください。
+現在の検証記録では、保存・終了判断 21 ケースと、通信・押下状態・設定移行・入力同期 38 ケースの計 59 ケースが成功しています。BLE 認証 5 ケースは別枠です。詳細は [回帰テストの説明](tests/CoreRegression/README.md) と [保存テストの説明](tests/ConfigPersistence/README.md) を参照してください。
 
 このテストは実際の GATT 接続、Bluetooth ドライバー、OS へのキー入力、UI イベント配線、タイマーの実スケジューリング、認証ハンドシェイク全体を保証しません。
 

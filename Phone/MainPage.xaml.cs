@@ -56,10 +56,9 @@ namespace Phone
         private const int SliderSendIntervalMs = 33;
 
         /// <summary>
-        /// 相対スライダーの振れ幅。delta は int8 なので ±127 が限界だが、
-        /// 1 回の delta を大きくしすぎると取りこぼしたときのズレが大きくなる。
+        /// 操作バーの高さ。横方向にしか読まないので、指で掴みやすい太さだけあればよい。
         /// </summary>
-        private const int RelativeRange = 100;
+        private const double SliderBarHeight = 60.0;
 
         /// <summary>画面に出しているスライダー 1 本ぶん。</summary>
         sealed class SliderView
@@ -67,13 +66,26 @@ namespace Phone
             public int Id;
             public bool IsRelative;
             public Label Caption;
-            public Slider Control;
+            public Grid Control;
+            public BoxView Fill;
+            public Label ValueLabel;
+            public BoxView RelativeBand;
+            public BoxView RelativeLine;
+            public Label RelativeValue;
+            public GraphicsView Input;
 
             /// <summary>絶対値で最後に送った値。変わっていなければ送らない。</summary>
             public int LastSent = -1;
+            public int CurrentValue;
 
             /// <summary>PC からの 0x15 を反映している間は true。送り返さないため。</summary>
             public bool Applying;
+            public bool IsDragging;
+            public double StartX;
+            public double LastX;
+            public int CurrentNotches;
+            public int SentNotches;
+            public int GestureProfile;
         }
 
         readonly List<SliderView> _sliders = new();
@@ -249,15 +261,36 @@ namespace Phone
                 {
                     var view = new SliderView { Id = i };
 
-                    view.Caption = new Label { FontSize = 12, Opacity = 0.8 };
+                    view.Caption = new Label { FontSize = 12, Opacity = 0.8, VerticalOptions = LayoutOptions.Center };
+                    view.Fill = new BoxView { HorizontalOptions = LayoutOptions.Start, WidthRequest = 0 };
+                    view.Fill.SetAppThemeColor(BoxView.ColorProperty, Colors.DodgerBlue, Colors.LightBlue);
+                    view.ValueLabel = new Label { FontSize = 12, HorizontalOptions = LayoutOptions.End, VerticalOptions = LayoutOptions.Center, Margin = new Thickness(0, 0, 10, 0) };
+                    view.RelativeBand = new BoxView { Opacity = 0.35, IsVisible = false, HorizontalOptions = LayoutOptions.Start };
+                    view.RelativeBand.SetAppThemeColor(BoxView.ColorProperty, Colors.DodgerBlue, Colors.LightBlue);
+                    view.RelativeLine = new BoxView { WidthRequest = 2, IsVisible = false, HorizontalOptions = LayoutOptions.Start };
+                    view.RelativeLine.SetAppThemeColor(BoxView.ColorProperty, Colors.Black, Colors.White);
+                    view.RelativeValue = new Label { FontSize = 12, IsVisible = false, HorizontalOptions = LayoutOptions.Center, VerticalOptions = LayoutOptions.Center };
+                    view.Control = new Grid { HeightRequest = SliderBarHeight };
+                    view.Control.IsClippedToBounds = true;
+                    view.Control.SetAppThemeColor(Grid.BackgroundColorProperty, Colors.LightGray, Colors.DarkGray);
+                    view.Control.SizeChanged += (s, e) => { if (!view.IsRelative) SetAbsoluteVisual(view, view.CurrentValue); };
+                    view.Control.Children.Add(view.Fill);
+                    view.Control.Children.Add(view.RelativeBand);
+                    view.Control.Children.Add(view.RelativeLine);
+                    view.Control.Children.Add(view.ValueLabel);
+                    view.Control.Children.Add(view.RelativeValue);
+                    view.Input = new GraphicsView { BackgroundColor = Colors.Transparent, InputTransparent = false };
+                    view.Input.StartInteraction += (s, e) => { if (e.Touches.Any()) OnSliderTouch(view, e.Touches[0]); };
+                    view.Input.DragInteraction += (s, e) => { if (e.Touches.Any()) OnSliderTouch(view, e.Touches[0]); };
+                    view.Input.EndInteraction += (s, e) => OnSliderTouchEnd(view, e.Touches.Any() ? e.Touches[0] : new Point(view.LastX, 0));
+                    view.Input.CancelInteraction += (s, e) => OnSliderTouchEnd(view, new Point(view.LastX, 0));
+                    view.Control.Children.Add(view.Input);
+                    SemanticProperties.SetDescription(view.Control, $"スライダー {i + 1}。横方向に操作");
 
-                    view.Control = new Slider { Minimum = 0, Maximum = 255 };
-                    view.Control.ValueChanged += (s, e) => OnSliderValueChanged(view);
-                    view.Control.DragStarted += (s, e) => OnSliderDragStarted();
-                    view.Control.DragCompleted += (s, e) => OnSliderDragCompleted(view);
-
+                    var row = new Grid { HeightRequest = SliderBarHeight };
+                    row.Children.Add(view.Control);
                     SliderArea.Add(view.Caption);
-                    SliderArea.Add(view.Control);
+                    SliderArea.Add(row);
                     _sliders.Add(view);
                 }
 
@@ -290,15 +323,19 @@ namespace Phone
                 {
                     if (relative)
                     {
-                        // ジョグダイヤル型。中央が 0 で、離すと戻る。
-                        view.Control.Minimum = -RelativeRange;
-                        view.Control.Maximum = RelativeRange;
-                        view.Control.Value = 0;
+                        // v4相対バーはタッチ開始点をゼロとする。
+                        view.CurrentNotches = view.SentNotches = 0;
+                        view.Fill.IsVisible = false;
+                        view.ValueLabel.IsVisible = false;
+                        view.RelativeBand.IsVisible = view.RelativeLine.IsVisible = view.RelativeValue.IsVisible = false;
                     }
                     else
                     {
-                        view.Control.Minimum = 0;
-                        view.Control.Maximum = 255;
+                        view.Fill.IsVisible = true;
+                        view.ValueLabel.IsVisible = true;
+                        view.CurrentValue = 0;
+                        view.ValueLabel.Text = "0%";
+                        view.Fill.WidthRequest = 0;
                     }
                     view.LastSent = -1;
                 }
@@ -309,44 +346,37 @@ namespace Phone
             }
         }
 
-        void OnSliderValueChanged(SliderView view)
+        void OnSliderTouch(SliderView view, Point point)
         {
-            // PC からの現在値を反映しているだけなら送り返さない。
-            // 送り返すと PC と往復して値が振動する。
-            if (view.Applying) return;
-
-            // ここでは送らない。タイマーが最新値だけを拾う (レート制限)。
-            if (!_sliderTimer.IsRunning) _sliderTimer.Start();
-        }
-
-        void OnSliderDragStarted()
-        {
-            _slidersBeingDragged++;
-            if (!_sliderTimer.IsRunning) _sliderTimer.Start();
-        }
-
-        void OnSliderDragCompleted(SliderView view)
-        {
-            if (_slidersBeingDragged > 0) _slidersBeingDragged--;
-
+            if (!view.IsDragging)
+            {
+                view.IsDragging = true;
+                view.GestureProfile = ProfileMode;
+                view.StartX = point.X;
+                view.LastX = point.X;
+                view.CurrentNotches = view.SentNotches = 0;
+                _slidersBeingDragged++;
+                if (!_sliderTimer.IsRunning) _sliderTimer.Start();
+            }
+            view.LastX = point.X;
             if (view.IsRelative)
             {
-                // 離したら中央に戻す。戻した分は動作ではないので送らない。
-                view.Applying = true;
-                try { view.Control.Value = 0; }
-                finally { view.Applying = false; }
+                view.CurrentNotches = SliderGestureMath.RelativeNotches(view.StartX, point.X);
+                UpdateRelativeOverlay(view, point.X - view.StartX);
             }
             else
             {
-                // **指を離した時点の値は必ず送る。** 絞りの都合で最終値が落ちると、
-                // PC 側の実際の値と表示がずれたままになる。
-                int value = (int)Math.Round(view.Control.Value);
-                view.LastSent = value;
-                _ = _ble.SendSliderAbsoluteAsync(ProfileMode, view.Id, (byte)Math.Clamp(value, 0, 255));
-                AppendLog($"送信 slider={view.Id} 絶対={value} (確定)");
+                SetAbsoluteVisual(view, SliderGestureMath.AbsoluteValue(point.X, view.Control.Width));
+                if (!_sliderTimer.IsRunning) _sliderTimer.Start();
             }
+        }
 
-            if (_slidersBeingDragged == 0) StopSliderSending();
+        void OnSliderTouchEnd(SliderView view, Point point)
+        {
+            if (!view.IsDragging) return;
+            OnSliderTouch(view, point);
+            if (view.IsRelative) FinishRelative(view);
+            else FinishAbsolute(view, view.CurrentValue);
         }
 
         /// <summary>33ms ごとに、変化があったスライダーだけ送る。</summary>
@@ -358,30 +388,90 @@ namespace Phone
             {
                 if (view.IsRelative)
                 {
-                    // ジョグダイヤル。中央から離れている間は送り続ける。
-                    int pos = (int)Math.Round(view.Control.Value);
-                    if (pos == 0) continue;
-                    _ = _ble.SendSliderDeltaAsync(ProfileMode, view.Id,
-                        (sbyte)Math.Clamp(pos, -127, 127));
+                    // 開始点からの移動量との差分だけを送る。停止中は送信しない。
+                    int pending = view.CurrentNotches - view.SentNotches;
+                    if (pending == 0) continue;
+                    int chunk = Math.Clamp(pending, -127, 127);
+                    view.SentNotches += chunk;
+                    _ = _ble.SendSliderDeltaAsync(view.GestureProfile, view.Id, (sbyte)chunk);
                 }
                 else
                 {
                     // 値が変わっていなければ送らない。
-                    int value = (int)Math.Round(view.Control.Value);
+                    int value = view.CurrentValue;
                     if (value == view.LastSent) continue;
                     view.LastSent = value;
-                    _ = _ble.SendSliderAbsoluteAsync(ProfileMode, view.Id,
+                    _ = _ble.SendSliderAbsoluteAsync(view.GestureProfile, view.Id,
                         (byte)Math.Clamp(value, 0, 255));
                 }
             }
 
             // つまんでいないのに動きも無いなら止める
-            if (_slidersBeingDragged == 0 && _sliders.TrueForAll(v => !v.IsRelative || Math.Round(v.Control.Value) == 0))
+            if (_slidersBeingDragged == 0)
                 StopSliderSending();
+        }
+
+        void UpdateRelativeOverlay(SliderView view, double x)
+        {
+            view.RelativeLine.IsVisible = view.RelativeBand.IsVisible = view.RelativeValue.IsVisible = true;
+            double start = Math.Clamp(view.StartX, 0, view.Control.Width);
+            double end = Math.Clamp(view.StartX + x, 0, view.Control.Width);
+            view.RelativeLine.TranslationX = start;
+            view.RelativeBand.TranslationX = Math.Min(start, end);
+            view.RelativeBand.WidthRequest = Math.Abs(end - start);
+            view.RelativeValue.Text = view.CurrentNotches == 0 ? "0" : $"{view.CurrentNotches:+#;-#;0}  {(view.CurrentNotches > 0 ? "→" : "←")}";
+        }
+
+        void FinishRelative(SliderView view)
+        {
+            int pending = view.CurrentNotches - view.SentNotches;
+            var chunks = SliderGestureMath.SplitDelta(pending).ToArray();
+            view.SentNotches = view.CurrentNotches;
+            view.IsDragging = false;
+            view.RelativeLine.IsVisible = view.RelativeBand.IsVisible = view.RelativeValue.IsVisible = false;
+            if (_slidersBeingDragged > 0) _slidersBeingDragged--;
+            if (_slidersBeingDragged == 0) StopSliderSending();
+            _ = SendRelativeCompletionAsync(view.GestureProfile, view.Id, chunks);
+        }
+
+        async Task SendRelativeCompletionAsync(int profile, int sliderId, IReadOnlyList<sbyte> chunks)
+        {
+            foreach (var chunk in chunks)
+                await _ble.SendSliderDeltaAsync(profile, sliderId, chunk);
+            await _ble.SendSliderDeltaAsync(profile, sliderId, 0);
+        }
+
+        void SetAbsoluteVisual(SliderView view, int value)
+        {
+            view.ValueLabel.Text = $"{value * 100 / 255}%";
+            view.Fill.WidthRequest = Math.Max(0, view.Control.Width * value / 255.0);
+            view.CurrentValue = value;
+        }
+
+        void FinishAbsolute(SliderView view, int value)
+        {
+            SetAbsoluteVisual(view, value);
+            _ = _ble.SendSliderAbsoluteAsync(view.GestureProfile, view.Id, (byte)value);
+            view.IsDragging = false;
+            if (_slidersBeingDragged > 0) _slidersBeingDragged--;
+            if (_slidersBeingDragged == 0) StopSliderSending();
         }
 
         void StopSliderSending()
         {
+            foreach (var view in _sliders)
+            {
+                if (view.IsDragging && view.IsRelative)
+                {
+                    int pending = view.CurrentNotches - view.SentNotches;
+                    var chunks = SliderGestureMath.SplitDelta(pending).ToArray();
+                    if (_ble.IsConnected) _ = SendRelativeCompletionAsync(view.GestureProfile, view.Id, chunks);
+                }
+                view.IsDragging = false;
+                if (view.RelativeLine is not null)
+                    view.RelativeLine.IsVisible = view.RelativeBand.IsVisible = view.RelativeValue.IsVisible = false;
+                view.CurrentNotches = view.SentNotches = 0;
+            }
             _slidersBeingDragged = 0;
             if (_sliderTimer is not null && _sliderTimer.IsRunning) _sliderTimer.Stop();
         }
@@ -536,13 +626,13 @@ namespace Phone
         {
             var view = _sliders.Find(v => v.Id == sliderId);
             if (view is null || view.IsRelative) return;
-            if (_slidersBeingDragged > 0) return;
+            if (view.IsDragging) return;
 
             view.Applying = true;
             try
             {
-                view.Control.Value = value;
-                view.LastSent = value;
+            SetAbsoluteVisual(view, value);
+            view.LastSent = value;
             }
             finally
             {

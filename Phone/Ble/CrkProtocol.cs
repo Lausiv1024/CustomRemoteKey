@@ -40,8 +40,9 @@ internal static class CrkProtocol
     /// <summary>
     /// 期待するプロトコルの版。**PC 側と同じ値でなければならない。**
     /// 食い違ったまま読むと PC 名がずれて化けるだけなので、接続を中止する。
+    /// 版ごとの変更点は PC 側の CrkProtocol.ProtocolVersion に書いてある。
     /// </summary>
-    public const int ProtocolVersion = 3;
+    public const int ProtocolVersion = 4;
 
     // Auth opcode (Central <-> Peripheral)
 
@@ -158,6 +159,7 @@ internal static class CrkProtocol
 
     /// <summary>
     /// スライダーの相対値 (Phone -> PC)。[0x04][profile][sliderId][delta int8]
+    /// delta はジェスチャー中の相対ノッチ差分 (10dp = 1ノッチ)。
     ///
     /// **取りこぼすとズレがそのまま残る** (絶対値と違って自己修復しない)。
     /// 1 回の delta を大きくしすぎないこと。
