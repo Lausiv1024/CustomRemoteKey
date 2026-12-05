@@ -30,6 +30,21 @@
 		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">26.0</SupportedOSPlatformVersion>
 	</PropertyGroup>
 
+	<!-- Android Release: 実機に直接入れる用の署名済み APK を作る (既定の .aab ではなく .apk)。
+	     キーストアはリポジトリの外に置き、パスワードは環境変数 CRK_KEYSTORE_PASS から読む。
+	     キーストアが無い場合は署名設定を付けず、デバッグ鍵で署名される。 -->
+	<PropertyGroup Condition="'$(Configuration)' == 'Release' And $([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
+		<AndroidPackageFormat>apk</AndroidPackageFormat>
+		<CrkKeyStorePath Condition="'$(CrkKeyStorePath)' == ''">$(USERPROFILE)\.android-keys\customremotekey.keystore</CrkKeyStorePath>
+	</PropertyGroup>
+	<PropertyGroup Condition="'$(Configuration)' == 'Release' And $([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android' And Exists('$(CrkKeyStorePath)')">
+		<AndroidKeyStore>true</AndroidKeyStore>
+		<AndroidSigningKeyStore>$(CrkKeyStorePath)</AndroidSigningKeyStore>
+		<AndroidSigningKeyAlias>customremotekey</AndroidSigningKeyAlias>
+		<AndroidSigningStorePass>env:CRK_KEYSTORE_PASS</AndroidSigningStorePass>
+		<AndroidSigningKeyPass>env:CRK_KEYSTORE_PASS</AndroidSigningKeyPass>
+	</PropertyGroup>
+
 	<ItemGroup>
 		<!-- App Icon -->
 		<MauiIcon Include="Resources\AppIcon\appicon.svg" ForegroundFile="Resources\AppIcon\appiconfg.svg" Color="#512BD4" />

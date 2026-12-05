@@ -845,6 +845,12 @@ internal sealed class BleCentral
     /// **Android 以外では何もしない。** それでも呼ぶ側は分岐しない。
     /// 2 度目の接続を試すこと自体には意味があるので (Phase 11 の下ごしらえ)。
     /// </summary>
+#if ANDROID
+    // Release のトリミングで Plugin.BLE の非公開フィールド _gatt が落とされないようにする。
+    [System.Diagnostics.CodeAnalysis.DynamicDependency(
+        System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.NonPublicFields,
+        "Plugin.BLE.Android.Device", "Plugin.BLE")]
+#endif
     static void RefreshGattCache(IDevice device)
     {
 #if ANDROID
