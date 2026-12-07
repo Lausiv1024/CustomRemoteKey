@@ -6,7 +6,12 @@ namespace CustomRemoteKey.Ble.Security
     /// ペアリング QR に載せる文字列の書式。
     /// スマホ側 (Phone/Ble/Security/PairingQr.cs) と必ず揃えること。
     ///
-    ///   CRK1:&lt;base64(pubX||pubY)&gt;:&lt;BLEアドレスの16進12桁&gt;
+    ///   CRK2:&lt;base64(SHA-256(PcKeyBundle))&gt;:&lt;BLEアドレスの16進12桁&gt;
+    ///
+    /// v5 (CRK2) から、鍵そのものではなく鍵の束 (ECDH 公開鍵 || ML-KEM の公開鍵) の
+    /// ハッシュを載せる。ML-KEM の公開鍵は 1184 バイトあり、QR に載せると細かすぎて
+    /// 画面越しに読みにくくなるため。鍵の本体は BLE で運び、スマホがこのハッシュで照合する。
+    /// ハッシュは 32 バイト全部を載せる (切り詰めると照合の強さが落ちる)。
     ///
     /// BLE アドレスを載せるのは、Windows がアドバタイズにカスタムサービスの UUID を
     /// 載せないため、スマホ側が Service UUID でスキャンしても PC を見つけられないから。
@@ -14,15 +19,15 @@ namespace CustomRemoteKey.Ble.Security
     /// </summary>
     internal static class PairingQr
     {
-        public const string Prefix = "CRK1";
+        public const string Prefix = "CRK2";
 
-        public static string Build(byte[] publicKey, ulong bluetoothAddress)
+        public static string Build(byte[] fingerprint, ulong bluetoothAddress)
         {
-            if (publicKey == null || publicKey.Length != CrkProtocol.PublicKeySize)
-                throw new ArgumentException("公開鍵の長さが不正です。", nameof(publicKey));
+            if (fingerprint == null || fingerprint.Length != CrkCrypto.FingerprintSize)
+                throw new ArgumentException("鍵のハッシュの長さが不正です。", nameof(fingerprint));
 
             return string.Format("{0}:{1}:{2}",
-                Prefix, Convert.ToBase64String(publicKey), FormatAddress(bluetoothAddress));
+                Prefix, Convert.ToBase64String(fingerprint), FormatAddress(bluetoothAddress));
         }
 
         /// <summary>下位 48bit を 16 進 12 桁で表す。区切り記号は入れない。</summary>

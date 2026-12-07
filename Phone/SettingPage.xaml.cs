@@ -95,6 +95,17 @@ public partial class SettingPage : ContentPage
                 FontSize = 12,
                 Opacity = 0.7,
             });
+            if (pc.IsLegacyPairing)
+            {
+                // ECDH だけで作った鍵は、ペアリング時の通信を録られていれば
+                // 量子計算機で解かれうる。使えはするので消さずに知らせるだけにする。
+                text.Add(new Label
+                {
+                    Text = "旧方式の鍵です。この PC とペアリングし直すと耐量子の方式に置き換わります。",
+                    FontSize = 12,
+                    TextColor = Colors.OrangeRed,
+                });
+            }
             row.Add(text, 1);
 
             var remove = new Button { Text = "削除", FontSize = 12, Padding = new Thickness(12, 4) };

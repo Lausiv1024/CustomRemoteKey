@@ -278,6 +278,11 @@ namespace CustomRemoteKey
                 var device = FindDevice(deviceId);
                 if (device == null || string.IsNullOrEmpty(device.PairingKey)) return null;
 
+                if (device.PairingVersion < DeviceConfig.HybridPairingVersion)
+                    Console.WriteLine("[BLE] {0} は旧方式 (ECDH のみ) の鍵でペアリングされています。"
+                        + "耐量子の方式にするには「デバイスの追加」でペアリングし直し、"
+                        + "登録先にこのデバイスを選んでください (ボタンの設定は引き継がれます)。", device.Name);
+
                 try
                 {
                     return Convert.FromBase64String(device.PairingKey);
@@ -289,6 +294,12 @@ namespace CustomRemoteKey
                 }
             });
         }
+
+        /// <summary>
+        /// ペアリング済みのデバイスの一覧。ペアリング画面の「置き換え先」の選択肢に使う。
+        /// </summary>
+        internal IReadOnlyList<DeviceConfig> PairedDevices =>
+            config.Devices.Where(d => !string.IsNullOrEmpty(d.PairingKey)).ToList();
 
         DeviceConfig FindDevice(Guid deviceId)
         {
@@ -305,23 +316,25 @@ namespace CustomRemoteKey
         /// 初回起動時に置かれる未ペアリングのプレースホルダが 1 台だけ残っている場合は、
         /// 新しく足さずにそれを昇格させる。別デバイスとして足してしまうと、
         /// ペアリング前に設定したボタンが行き場を失うため。
+        ///
+        /// <paramref name="replaceDeviceId"/> を渡すと、そのデバイスのボタンの設定を引き継いだまま
+        /// 鍵だけを差し替える (旧方式の鍵からの移行用、<see cref="PairingRegistration"/> 参照)。
         /// </summary>
-        internal void RegisterPairedDevice(Guid id, string name, string bleAddress, string pairingKey)
+        internal void RegisterPairedDevice(Guid id, string name, string bleAddress, string pairingKey,
+                                           Guid? replaceDeviceId = null)
         {
-            var target = config.Devices.Count == 1 && string.IsNullOrEmpty(config.Devices[0].PairingKey)
-                ? config.Devices[0]
-                : null;
+            var target = PairingRegistration.Apply(
+                config, id, name, bleAddress, pairingKey, replaceDeviceId, out Guid? retired);
 
-            if (target == null)
+            if (retired.HasValue)
             {
-                target = DeviceConfig.CreateDefault(name);
-                config.Devices.Add(target);
+                // 旧い鍵で張ったセッションがまだ生きていれば、ここで打ち切る。
+                // 鍵は設定から消えたので、次の接続からは旧い鍵では繋がらない。
+                ble.RevokeSessions(retired.Value);
+                input.ReleaseAll(retired.Value);
+                synchronization.InvalidateVolume(retired.Value);
+                Console.WriteLine("デバイスの鍵を置き換えました: {0} ({1} → {2})", name, retired.Value, id);
             }
-
-            target.Id = id;
-            target.Name = name;
-            target.BleAddress = bleAddress;
-            target.PairingKey = pairingKey;
 
             BuildDeviceMenu();
             SwitchDevice(target);

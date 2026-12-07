@@ -2144,11 +2144,11 @@ BLEリンクは平文のまま扱い、その上に独自のセキュアチャ�
 3. リプレイ耐性 : 記録されたパケットを再送されてもキー入力が再現されない
 
 ### 使用するプリミティブ
-独自の暗号方式は作らない。すべてBCL標準の範囲で足りる。
+独自の暗号方式は作らない。ML-KEM 以外はBCL標準の範囲で足りる。
 
 | 用途 | 実装 |
 |---|---|
-| 鍵合意 | `ECDiffieHellman` (nistP256) |
+| 鍵合意 (ペアリング時のみ) | `ECDiffieHellman` (nistP256) + ML-KEM-768 (FIPS 203、BouncyCastle.Cryptography 2.7.0) のハイブリッド |
 | 鍵導出 | `HKDF` (SHA-256) |
 | 認証付き暗号 | `AesGcm` (256bit) |
 | MAC | `HMACSHA256` |
@@ -2162,6 +2162,33 @@ BLEリンクは平文のまま扱い、その上に独自のセキュアチャ�
 `DeriveRawSecretAgreement` で生の共有秘密を取り出し、`HKDF.DeriveKey` を明示的に掛ける。
 `DeriveKeyFromHash` 系は HKDF ではないので使わないこと。
 
+#### 耐量子化 (プロトコル v5)
+量子計算機で破られうるのは公開鍵暗号の部分、つまり**ペアリング時の鍵合意だけ**。
+ペアリングの通信を録られて後から ECDH を解かれると `PairingKey` が漏れ、
+そこから導く全セッションが読める・偽造できる (harvest now, decrypt later)。
+セッション確立 (HMAC-SHA256) と Control/State の暗号化 (AES-256-GCM) は共通鍵なので
+そのままで耐量子性があり、変えていない。相手の検証は QR のハッシュ照合・6桁の確認コード・
+HMAC で行っていて署名を使っていないので、ML-DSA などの耐量子署名も要らない。
+
+- **ハイブリッドにしている。** ML-KEM の実装はまだ若いので ECDH を残し、
+  どちらか片方が破られても `PairingKey` が守られるようにした。
+- **ML-KEM は BouncyCastle を使う。** BCL の `MLKem` は Android では使えず、
+  Windows でも Windows 11 の新しい版にしか無い (`SupportedOSPlatformVersion` は Windows 10)。
+  両側で同じ実装に揃えた。Windows CNG の実装と鍵生成・カプセル化・復号が一致することを
+  `tests/PairingCrypto` で確かめている。
+- **v1 (ECDH だけ) のペアリングは受け付けない。** PC は `0x01` に `PairUnsupported` を返し、
+  スマホは `CRK1` の QR を拒否する。
+- **v1 で作った既存の `PairingKey` は使い続けられる。** 設定に `PairingVersion` を持たせ
+  (欄の無い古い設定は 0 = v1)、PC はセッション確立時にログで、スマホは設定画面で
+  再ペアリングを勧める。
+  - スマホ側は同じ BLE アドレスの PC とペアリングし直せば、鍵がその場で置き換わる。
+  - PC 側は `AddDevice` の確認コードの画面で「登録先」を選べる。既存のペアリング済みデバイスを
+    選ぶと、**ボタン・スライダーの設定を引き継いだまま鍵と ID だけを差し替え**、旧い鍵は設定から消え、
+    旧い ID のセッションはその場で打ち切る (`PairingRegistration`)。
+    既定は「新しく追加」で、ペアリング済みが旧方式の 1 台だけのときだけそれを選んでおく。
+    別のスマホの項目を誤って置き換えると、そのスマホは繋がらなくなる (そのスマホで再ペアリングすれば戻る)。
+- 鍵の断片は ATT の上限 512B ぎりぎりまで使わず、MTU 247 相当 (データ 239B) に抑えている。
+
 現行の「RSA-PKCS1v1.5 + AES-CBC + IV固定」は全廃する。
 
 ### 初回ペアリング
@@ -2169,39 +2196,62 @@ OSのNumeric Comparisonが使えなくなるため、**中間者攻撃を防ぐO
 ここに既存のQR実装を充てる。前回「QR廃止推奨」と書いたのはOSペアリングを使う前提だったためで、
 アプリ層に寄せる以上 **QRは残して主経路にする**。
 
-1. PCが `AddDevice` を開いた時点でエフェメラルなECDH鍵ペアを生成し、
-   **公開鍵と PC の BLE アドレスをQRで表示**する（既存のQR生成・読み取りの導線を流用）。
+1. PCが `AddDevice` を開いた時点でエフェメラルなECDH鍵ペアと ML-KEM-768 鍵ペアを生成し、
+   **鍵の束 `PcKeyBundle = ecdhPub(64) || ek(1184)` の SHA-256 と PC の BLE アドレスをQRで表示**する
+   （既存のQR生成・読み取りの導線を流用）。鍵の本体は 1248 バイトあり QR に重いので載せない。
    BLEアドレスを載せるのは、Service UUID でスキャンできないため
    （上記「アドバタイズに Service UUID は載らない」参照）。
    スマホはこのアドレスを保存し、以降は `ConnectToKnownDeviceAsync` で直接繋ぐ。
-2. スマホがQRを読み、自分のECDH鍵ペアを生成してAuth Characteristicへ公開鍵を書き込む。
-3. 双方でECDH共有秘密を計算し、長期鍵を導出する。
-   `PairingKey = HKDF(sharedSecret, salt = pcPub || phonePub, info = "CRK-pair-v1", 32byte)`
+2. スマホがQRを読み、Auth で `PcKeyBundle` を分割して読み出し、**QR のハッシュと照合する**。
+   合わなければ中止する (これで ML-KEM 込みで PC を認証できる)。
+   照合できたら ek へカプセル化し、自分の ECDH 鍵ペアを作って
+   `PhoneKeyBundle = ecdhPub(64) || ct(1088)` と端末名を Auth へ分割して書き込む。
+3. 双方で ML-KEM と ECDH の共有秘密を計算し、長期鍵を導出する。
+   `PairingKey = HKDF(ss_mlkem || ss_ecdh, salt = SHA-256("CRK-pair-v2" || PcKeyBundle || PhoneKeyBundle), info = "CRK-pair-v2", 32byte)`
 4. 双方が `HKDF(..., info = "CRK-confirm-v1")` から**6桁の確認コード**を導出し、
    PC画面とスマホ画面の両方に表示してユーザーが一致を目視確認する。
 5. 一致したらPCはデバイスID・表示名・`PairingKey` を設定ファイルに、
    スマホは `SecureStorage` に保存する。
 
-手順4は、手順1のQRを読ませている時点で中間者は排除できているので本来は冗長。
-ただし**QRを使えない端末向けのフォールバック経路**（手順1を飛ばして6桁確認だけで成立させる）を
-用意するため、常に計算・表示する形にしておく。
+手順4は、スマホから見た中間者は手順2のハッシュ照合で排除できているので、その向きには冗長。
+ただし **PC から見て「繋いできたのがこのスマホか」を確かめられるのはこのコードだけ**であり、
+QRを使えない端末向けのフォールバック経路も考えて、常に計算・表示する。
 
-#### QRの中身 (Phase 5b で確定)
+#### QRの中身 (v5 で変更)
 ```
-CRK1:<base64(pubX||pubY)>:<BLEアドレスの16進12桁>
+CRK2:<base64(SHA-256(PcKeyBundle))>:<BLEアドレスの16進12桁>
 ```
+ハッシュは 32 バイト全部を載せる (切り詰めると照合の強さが落ちる)。
+v4 までの `CRK1:<base64(pubX||pubY)>:<アドレス>` はスマホが「PC のアプリが古い」として拒否する。
 BLEアドレスはコロン無しの大文字16進。Plugin.BLE の Android 実装はMACの6バイトを
 Guidの末尾6バイトに置いたものをデバイスIDにしているので、同じ規則で組み直せば
 スキャンを飛ばして `ConnectToKnownDeviceAsync` で直結できる。
 **iOSのデバイスIDは端末ごとに割り振られる別物なのでこの変換は使えない**（Phase 9 の課題）。
 
-#### Auth のメッセージ (Phase 5b で確定)
+#### Auth のメッセージ (v5 で変更)
+ML-KEM の公開鍵 (1184B) も暗号文 (1088B) も 1 PDU に載らず、ATT の値の上限 512B も超えるので、
+long write や長い Notify に頼らず、毎回 `MTU-3` に収まる断片に分けて運ぶ。
+offset / total はビッグエンディアン 2 バイト。枠は `PairingTransfer.cs` (PC/スマホ各側) にある。
+
 | opcode | 向き | 内容 |
 |---|---|---|
-| `0x01` PAIR_REQUEST | Phone → PC (Write) | `[1..64]` スマホの公開鍵 / `[65..]` 端末名 (UTF-8, 任意) |
+| `0x01` PAIR_REQUEST (v1) | Phone → PC (Write) | **廃止**。PC は `PAIR_RESPONSE(0x03)` を返す |
 | `0x02` PAIR_RESPONSE | PC → Phone (Notify) | `[1]` status / `[2..17]` デバイスID (status=OK のときのみ) |
+| `0x08` PAIR_KEY_READ | Phone → PC (Write) | `[1..2]` offset |
+| `0x09` PAIR_KEY_CHUNK | PC → Phone (Notify) | `[1..2]` offset / `[3..4]` total / `[5..]` PcKeyBundle の断片 |
+| `0x0A` PAIR_UPLOAD | Phone → PC (Write) | `[1..2]` offset / `[3..4]` total / `[5..]` (PhoneKeyBundle \|\| 端末名) の断片 |
+| `0x0B` PAIR_UPLOAD_ACK | PC → Phone (Notify) | `[1..2]` PC が次に欲しい offset |
 
-status: `0x00` OK / `0x01` PCがペアリング画面を開いていない / `0x02` 要求が不正。
+status: `0x00` OK / `0x01` PCがペアリング画面を開いていない / `0x02` 要求が不正 / `0x03` 廃止した v1 の要求。
+
+- 最後の `PAIR_UPLOAD` への応答は `PAIR_RESPONSE`。**途中の手順で失敗したときも `PAIR_RESPONSE` で返す**ので、
+  スマホは断片の応答待ちでもこれを拾う。
+- スマホは `PAIR_KEY_CHUNK` の offset / total が要求と一致することを必ず確かめる
+  (待ち受けは opcode でしか絞っていないため)。`PAIR_UPLOAD_ACK` の offset が食い違ったら中止する。
+- PC は受け取る束を未認証の入力として扱う。total は `PhoneKeyBundle` の長さから +64 バイトまで、
+  offset 0 で始め直し、続きは前の断片の直後だけを受け付ける。不正なら途中経過を捨てる。
+  組み立て中の接続以外からの続きは受け付けず、その接続が切れたら途中経過を捨てる。
+- ペアリングの応答は**要求してきた接続にだけ** Notify する。
 
 - **デバイスIDはPCが採番してPAIR_RESPONSEで返す。** Phase 5c の HELLO でスマホが
   これを名乗り、PCはどの `PairingKey` で検証するかを引く。
@@ -2346,7 +2396,7 @@ reason: `0x01` 知らないデバイスID / `0x02` 長さ不正 / `0x03` HELLO�
 | `MainWindow.xaml(.cs)` | 維持しつつ整理。デバイス選択が機能していない・ダミー`"Sample"`追加・`Window_KeyDown`のデバッグ残骸を除去。`ButtonCountX/Y` 定数をやめてグリッドを動的生成に |
 | `Behaviours/*` | データ/UI分離のうえ再構成。`InputHotKey`の連打タイマーとキー合成ロジックは流用 |
 | `DeviceProperty.cs` | 永続化モデルとして再定義。`PubKeyXML`/`PrivateKeyXML` を削除し、固定長配列 `[6,20]` を可変長リスト+グリッドサイズへ |
-| `AddDevice.xaml(.cs)` | ✅ Phase 5b で作り直し済み。QRの中身をECDH公開鍵+BLEアドレスに変え、6桁確認コードの表示を追加 |
+| `AddDevice.xaml(.cs)` | ✅ Phase 5b で作り直し済み。QRの中身をECDH公開鍵+BLEアドレスに変え、6桁確認コードの表示を追加 (v5 で ECDH+ML-KEM の鍵の束のハッシュ+BLEアドレスに変更) |
 | `Networking/*` | **全削除**し、`Ble/` として作り直し |
 | `Phone/BLEServer.cs`, `Phone/Client.cs` | **削除** |
 | `Phone/MainPage.xaml.cs` | ボタン押下→BLE送信を新規実装。TCP関連とコメントアウトの塊を除去 |

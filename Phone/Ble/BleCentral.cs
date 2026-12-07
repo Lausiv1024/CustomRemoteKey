@@ -3,6 +3,7 @@ using Plugin.BLE;
 using Plugin.BLE.Abstractions;
 using Plugin.BLE.Abstractions.Contracts;
 using Plugin.BLE.Abstractions.EventArgs;
+using System.Security.Cryptography;
 
 namespace Phone.Ble;
 
@@ -99,11 +100,28 @@ internal sealed class BleCentral
     sealed class AuthWaiter
     {
         public byte Expected { get; init; }
+
+        /// <summary>
+        /// ペアリングの途中の手順では、PC は失敗を PAIR_RESPONSE で返す。
+        /// そのときは期待した opcode でなくてもこれを拾う。
+        /// </summary>
+        public bool AcceptsPairResponse { get; init; }
+
         public TaskCompletionSource<byte[]> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Accepts(byte opcode) =>
+            opcode == Expected || opcode == CrkProtocol.OpAuthFail ||
+            (AcceptsPairResponse && opcode == CrkProtocol.OpPairResponse);
     }
 
     AuthWaiter _authWaiter;
+
+    /// <summary>
+    /// 交渉できた MTU。ペアリングの鍵を分割する大きさを決める。
+    /// 交渉に失敗したときは既定の 23 のまま (遅くなるだけで通る)。
+    /// </summary>
+    int _mtu = 23;
 
     /// <summary>
     /// 接続ごとのセッション鍵 (Phase 5c)。確立できていなければ null。
@@ -362,6 +380,7 @@ internal sealed class BleCentral
 
             // 既定 MTU 23 では State のラベルが載らないので広げる
             var mtu = await _device.RequestMtuAsync(CrkProtocol.DesiredMtu, ct);
+            _mtu = mtu >= 23 ? mtu : 23;
             Report($"MTU: {mtu}");
 
             // ボタン入力のレイテンシは connection interval に律速される
@@ -881,21 +900,25 @@ internal sealed class BleCentral
 
         // 待っている応答か、失敗の通知だけを拾う。取り違えると別の手順の
         // ペイロードを解釈してしまうので、opcode で必ず絞る。
-        if (data[0] != waiter.Expected && data[0] != CrkProtocol.OpAuthFail) return;
+        if (!waiter.Accepts(data[0])) return;
 
         Interlocked.CompareExchange(ref _authWaiter, null, waiter);
         waiter.Completion.TrySetResult(data);
         // 診断表示より先に待機中の認証処理へ応答を渡す。
-        Report($"Auth 受信: {Convert.ToHexString(data)}");
+        // 鍵の断片は長いので頭だけ出す (公開情報だが、ログが埋まる)。
+        Report(data.Length > 24
+            ? $"Auth 受信: {Convert.ToHexString(data, 0, 8)}… ({data.Length} バイト)"
+            : $"Auth 受信: {Convert.ToHexString(data)}");
     }
 
     /// <summary>
     /// Auth へ書き込み、期待する opcode の通知が返るまで待つ。
     /// AuthFail (0x07) もここで返るので、呼び出し側が opcode を見て判断する。
     /// </summary>
-    async Task<byte[]> ExchangeAuthAsync(byte[] request, byte expected, CancellationToken ct)
+    async Task<byte[]> ExchangeAuthAsync(byte[] request, byte expected, CancellationToken ct,
+                                         bool acceptsPairResponse = false)
     {
-        var waiter = new AuthWaiter { Expected = expected };
+        var waiter = new AuthWaiter { Expected = expected, AcceptsPairResponse = acceptsPairResponse };
         Interlocked.Exchange(ref _authWaiter, waiter);
 
         try
@@ -916,59 +939,128 @@ internal sealed class BleCentral
     /// <summary>
     /// アプリ層ペアリングを行う (Goal.md「初回ペアリング」の手順 2〜3)。
     ///
-    /// QR から得た PC の公開鍵と、その場で作ったエフェメラル鍵で共有秘密を計算し、
-    /// PairingKey と 6 桁の確認コードを導出する。保存は呼び出し側が
-    /// ユーザーの目視確認を取ってから行う。
+    /// プロトコル v5 では P-256 ECDH + ML-KEM-768 のハイブリッド:
+    ///   1. PC の鍵の束 (ECDH 公開鍵 || ML-KEM の公開鍵) を BLE で分割して読む
+    ///   2. **QR に載っていたハッシュと照合する。** 合わなければ中断する
+    ///   3. ML-KEM でカプセル化し、ECDH と合わせて PairingKey と確認コードを導出する
+    ///   4. 自分の鍵の束 (ECDH 公開鍵 || 暗号文) と端末名を分割して送る
+    /// 保存は呼び出し側がユーザーの目視確認を取ってから行う。
     /// </summary>
-    public async Task<PairingOutcome> PairAsync(byte[] pcPublicKey, string deviceName, CancellationToken ct = default)
+    public async Task<PairingOutcome> PairAsync(byte[] pcFingerprint, string deviceName, CancellationToken ct = default)
     {
         if (_auth is null)
             return PairingOutcome.Fail("Auth の characteristic が見つかりません。PC 側のアプリを起動し直してください。");
 
-        using var ecdh = CrkCrypto.CreateEphemeralKey();
-        byte[] phonePublicKey = CrkCrypto.ExportPublicKey(ecdh);
-
+        int capacity = PairingTransfer.ChunkCapacity(_mtu);
+        byte[] pairingKey = null;
         byte[] response;
         try
         {
-            response = await ExchangeAuthAsync(
-                CrkProtocol.PairRequest(phonePublicKey, deviceName), CrkProtocol.OpPairResponse, ct);
+            // 1. PC の鍵の束を読む
+            var pcKeyBundle = new byte[CrkCrypto.PcKeyBundleSize];
+            int received = 0;
+            while (received < pcKeyBundle.Length)
+            {
+                byte[] frame = await ExchangeAuthAsync(
+                    PairingTransfer.KeyRead(received), CrkProtocol.OpPairKeyChunk, ct, acceptsPairResponse: true);
+
+                if (frame[0] == CrkProtocol.OpPairResponse && frame.Length >= 2)
+                    return PairingOutcome.Fail(DescribePairStatus(frame[1]));
+
+                if (!PairingTransfer.TryParseKeyChunk(frame, received, pcKeyBundle.Length, out byte[] chunk))
+                    return PairingOutcome.Fail("PC から届いた鍵の断片が不正です。もう一度やり直してください。");
+
+                chunk.CopyTo(pcKeyBundle, received);
+                received += chunk.Length;
+            }
+
+            // 2. QR のハッシュと照合する。ここが PC を認証している唯一の箇所。
+            //    BLE に割り込んだ相手が差し替えた鍵は、ここで必ず弾かれる。
+            if (!CrkCrypto.FixedTimeEquals(CrkCrypto.Fingerprint(pcKeyBundle), pcFingerprint))
+                return PairingOutcome.Fail(
+                    "PC から届いた鍵が QR と一致しません。別の機器が割り込んでいる可能性があるため中止しました。");
+
+            // 3. 鍵を導出する
+            try
+            {
+                pairingKey = CrkCrypto.DerivePhonePairingKey(pcKeyBundle, out byte[] phoneKeyBundle);
+                response = await UploadPairingAsync(
+                    CrkProtocol.PairUploadPayload(phoneKeyBundle, deviceName), capacity, ct);
+            }
+            catch (ArgumentException ex)
+            {
+                // ML-KEM の公開鍵の係数が範囲外 / ECDH の点が曲線上に無い
+                return PairingOutcome.Fail($"PC の鍵が不正です: {ex.Message}");
+            }
+            catch (CryptographicException ex)
+            {
+                return PairingOutcome.Fail($"鍵の導出に失敗しました: {ex.Message}");
+            }
         }
         catch (OperationCanceledException)
         {
+            Zero(pairingKey);
             return PairingOutcome.Fail("PC から応答がありません。PC 側で「デバイスの追加」の画面が開いているか確認してください。");
         }
         catch (Exception ex)
         {
+            Zero(pairingKey);
             return PairingOutcome.Fail($"ペアリング要求の送信に失敗しました: {ex.Message}");
         }
 
-        if (response.Length < 2 || response[0] != CrkProtocol.OpPairResponse)
-            return PairingOutcome.Fail("PC の応答が不正です。");
+        string failure = null;
+        if (response is null || response.Length < 2 || response[0] != CrkProtocol.OpPairResponse)
+            failure = "PC の応答が不正です。";
+        else if (response[1] != CrkProtocol.PairOk)
+            failure = DescribePairStatus(response[1]);
+        else if (response.Length < 2 + 16)
+            failure = "PC の応答にデバイスIDが含まれていません。";
 
-        if (response[1] != CrkProtocol.PairOk)
-            return PairingOutcome.Fail(DescribePairStatus(response[1]));
-
-        if (response.Length < 2 + 16)
-            return PairingOutcome.Fail("PC の応答にデバイスIDが含まれていません。");
-
-        try
+        if (failure != null)
         {
-            using var peer = CrkCrypto.ImportPublicKey(pcPublicKey);
-            byte[] pairingKey = CrkCrypto.DerivePairingKey(ecdh, peer, pcPublicKey, phonePublicKey);
+            Zero(pairingKey);
+            return PairingOutcome.Fail(failure);
+        }
 
-            return new PairingOutcome
-            {
-                Success = true,
-                DeviceId = new Guid(response[2..18]),
-                PairingKey = pairingKey,
-                ConfirmCode = CrkCrypto.DeriveConfirmCode(pairingKey),
-            };
-        }
-        catch (Exception ex)
+        return new PairingOutcome
         {
-            return PairingOutcome.Fail($"鍵の導出に失敗しました: {ex.Message}");
+            Success = true,
+            DeviceId = new Guid(response[2..18]),
+            PairingKey = pairingKey,
+            ConfirmCode = CrkCrypto.DeriveConfirmCode(pairingKey),
+        };
+    }
+
+    /// <summary>
+    /// 自分の鍵の束を分割して送る。途中の断片には ACK (次の offset) が返り、
+    /// 最後の断片には PAIR_RESPONSE が返る。途中で失敗した場合も PAIR_RESPONSE が返る。
+    /// </summary>
+    async Task<byte[]> UploadPairingAsync(byte[] payload, int capacity, CancellationToken ct)
+    {
+        int offset = 0;
+        while (true)
+        {
+            byte[] frame = PairingTransfer.Upload(payload, offset, capacity);
+            int next = offset + frame.Length - PairingTransfer.ChunkHeaderSize;
+            bool last = next >= payload.Length;
+
+            byte[] reply = await ExchangeAuthAsync(
+                frame, last ? CrkProtocol.OpPairResponse : CrkProtocol.OpPairUploadAck, ct,
+                acceptsPairResponse: true);
+
+            if (last || reply[0] != CrkProtocol.OpPairUploadAck) return reply;
+
+            // PC が受け取った位置と食い違ったら続けない。取りこぼしを黙って埋めない。
+            if (!PairingTransfer.TryParseUploadAck(reply, out int acked) || acked != next)
+                return null;
+
+            offset = next;
         }
+    }
+
+    static void Zero(byte[] secret)
+    {
+        if (secret != null) CryptographicOperations.ZeroMemory(secret);
     }
 
     static string DescribePairStatus(byte status) => status switch
@@ -977,6 +1069,8 @@ internal sealed class BleCentral
             "PC がペアリングを受け付けていません。PC 側で「デバイスの追加」を開いてから読み取ってください。",
         CrkProtocol.PairBadRequest =>
             "PC がペアリング要求を受け付けませんでした。QR を読み直してください。",
+        CrkProtocol.PairUnsupported =>
+            "PC とスマホのアプリの版が合っていません。両方を最新にしてください。",
         _ => $"PC がペアリングを拒否しました (status=0x{status:X2})。",
     };
 

@@ -55,7 +55,7 @@ public partial class QRReading : ContentPage
         Processing.IsRunning = true;
         try
         {
-            if (!PairingQr.TryParse(qrText, out var pcPublicKey, out var bleAddress, out var parseError))
+            if (!PairingQr.TryParse(qrText, out var pcFingerprint, out var bleAddress, out var parseError))
             {
                 await FailAsync(parseError);
                 return;
@@ -82,8 +82,8 @@ public partial class QRReading : ContentPage
                 return;
             }
 
-            Status.Text = "ペアリング要求を送信しています...";
-            var result = await ble.PairAsync(pcPublicKey, DeviceInfo.Current.Model);
+            Status.Text = "鍵を交換しています...";
+            var result = await ble.PairAsync(pcFingerprint, DeviceInfo.Current.Model);
             if (!result.Success)
             {
                 await ble.DisconnectAsync();
@@ -91,8 +91,8 @@ public partial class QRReading : ContentPage
                 return;
             }
 
-            // ここが中間者への最後の砦。QR を読ませている時点で本来は排除できているが、
-            // QR を使わない経路を将来足すことも考えて常に確認させる。
+            // スマホから見た中間者は QR のハッシュ照合で排除できている。PC から見て
+            // 「繋いできたのがこのスマホか」を確かめられるのはこのコードだけなので、必ず確認させる。
             Processing.IsRunning = false;
             Status.Text = "";
             bool matched = await DisplayAlertAsync(
@@ -113,6 +113,7 @@ public partial class QRReading : ContentPage
                 Name = ble.PcName ?? "PC",
                 BleAddress = bleAddress,
                 PairingKey = result.PairingKey,
+                PairingVersion = PairedPc.HybridPairingVersion,
             };
 
             if (!await PairingStore.SaveAsync(paired))

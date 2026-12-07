@@ -30,6 +30,15 @@
         <TextBlock Text="デバイス名" Margin="0,4,0,4"/>
         <TextBox x:Name="DeviceNameBox" MaxLength="48"/>
 
+        <!-- ペアリング済みのデバイスがあるときだけ出す。旧方式の鍵からの移行で、
+             ボタンの設定を引き継いだまま鍵だけを差し替えるため -->
+        <StackPanel x:Name="TargetPanel" IsVisible="False">
+          <TextBlock Text="登録先" Margin="0,12,0,4"/>
+          <ComboBox x:Name="TargetBox" HorizontalAlignment="Stretch"
+                    SelectionChanged="TargetBox_SelectionChanged"/>
+          <TextBlock x:Name="TargetNote" TextWrapping="Wrap" FontSize="12" Opacity="0.7" Margin="0,4,0,0"/>
+        </StackPanel>
+
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,20,0,0" Spacing="8">
           <Button x:Name="RegisterButton" Content="一致する（登録）" Width="160"
                   Classes="accent" Click="Register_Click"/>

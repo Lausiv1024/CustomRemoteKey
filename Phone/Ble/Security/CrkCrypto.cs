@@ -1,6 +1,10 @@
 ﻿using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using Org.BouncyCastle.Crypto.Generators;
+using Org.BouncyCastle.Crypto.Kems;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Security;
 
 namespace Phone.Ble.Security;
 
@@ -8,7 +12,8 @@ namespace Phone.Ble.Security;
 /// Goal.md のセキュリティ方針で使う暗号プリミティブ。
 /// PC 側 (CustomRemoteKey/Ble/Security/CrkCrypto.cs) と必ず揃えること。
 ///
-/// 独自の暗号方式は作らない。すべて BCL 標準の範囲。
+/// 独自の暗号方式は作らない。ML-KEM (FIPS 203) だけは BCL の MLKem が
+/// Android と Windows 10 で使えないので BouncyCastle を使う。それ以外は BCL 標準。
 /// </summary>
 internal static class CrkCrypto
 {
@@ -17,7 +22,7 @@ internal static class CrkCrypto
     public const int TagSize = 16;
 
     // HKDF の info。用途ごとに変えて鍵を分離する。
-    static readonly byte[] InfoPair = "CRK-pair-v1"u8.ToArray();
+    static readonly byte[] InfoPair = "CRK-pair-v2"u8.ToArray();
     static readonly byte[] InfoConfirm = "CRK-confirm-v1"u8.ToArray();
     static readonly byte[] InfoSession = "CRK-session-v1"u8.ToArray();
 
@@ -48,25 +53,180 @@ internal static class CrkCrypto
         return peer.PublicKey;
     }
 
-    /// <summary>
-    /// 長期鍵 PairingKey を導出する。salt に双方の公開鍵を入れて、
-    /// 同じ共有秘密でも組み合わせが違えば別の鍵になるようにする。
-    /// </summary>
-    public static byte[] DerivePairingKey(
-        ECDiffieHellman self, ECDiffieHellmanPublicKey peer, byte[] pcPublicKey, byte[] phonePublicKey)
-    {
-        byte[] salt = Concat(pcPublicKey, phonePublicKey);
+    // ------------------------------------------------------------------
+    // ペアリング (プロトコル v5): P-256 ECDH + ML-KEM-768 のハイブリッド鍵合意
+    //
+    // 量子計算機で破られうるのは公開鍵暗号の部分だけで、ここ (ペアリング時の鍵合意) しかない。
+    // セッション確立 (HMAC-SHA256) と Control/State の暗号化 (AES-256-GCM) は共通鍵なので
+    // そのままで耐量子性がある。逆に言えば、ペアリングの通信を録られて後から ECDH を
+    // 解かれると PairingKey が漏れ、そこから導く全セッションが読める・偽造できる。
+    //
+    // ECDH を残してハイブリッドにするのは、ML-KEM の実装がまだ若いため。
+    // どちらか片方が破られても、もう片方が残っていれば PairingKey は守られる。
+    //
+    //   PC     : ECDH 鍵ペア + ML-KEM 鍵ペアを作る。PcKeyBundle = ecdhPub(64) || ek(1184)
+    //            QR には SHA-256(PcKeyBundle) だけを載せる (1248 バイトは QR に重い)
+    //   Phone  : BLE で PcKeyBundle を読み、QR のハッシュと一致するか確かめてから
+    //            ek へカプセル化し、自分の ECDH 鍵を作る。PhoneKeyBundle = ecdhPub(64) || ct(1088)
+    //   双方   : PairingKey = HKDF(ss_mlkem || ss_ecdh,
+    //                              salt = SHA-256("CRK-pair-v2" || PcKeyBundle || PhoneKeyBundle),
+    //                              info = "CRK-pair-v2")
+    //
+    // PC の鍵がハッシュ照合で認証されるので、スマホから見た中間者は ML-KEM 込みで排除できる。
+    // PC から見たスマホの認証は従来どおり 6 桁の確認コードが担う。
+    // ------------------------------------------------------------------
 
-        // ECDH の生の共有秘密を取り出し、HKDF は明示的に掛ける。
-        // DeriveKeyFromHash 系は HKDF ではないので使わない。
-        byte[] shared = self.DeriveRawSecretAgreement(peer);
+    public const int EcdhPublicKeySize = 64;
+    public const int MlKemPublicKeySize = 1184;
+    public const int MlKemCiphertextSize = 1088;
+    public const int MlKemSecretSize = 32;
+
+    /// <summary>PC が BLE で配る鍵の束。ecdhPub || ML-KEM の ek。</summary>
+    public const int PcKeyBundleSize = EcdhPublicKeySize + MlKemPublicKeySize;
+
+    /// <summary>スマホが PC へ送る鍵の束。ecdhPub || ML-KEM の暗号文。</summary>
+    public const int PhoneKeyBundleSize = EcdhPublicKeySize + MlKemCiphertextSize;
+
+    /// <summary>QR に載せる PcKeyBundle のハッシュの長さ。切り詰めない。</summary>
+    public const int FingerprintSize = 32;
+
+    static readonly MLKemParameters MlKem768 = MLKemParameters.ml_kem_768;
+
+    /// <summary>ペアリング画面を開いている間だけ PC が持つ鍵。閉じたら必ず Dispose する。</summary>
+    public sealed class PcPairingKeys : IDisposable
+    {
+        internal PcPairingKeys(ECDiffieHellman ecdh, MLKemPrivateKeyParameters mlKem, byte[] bundle)
+        {
+            Ecdh = ecdh;
+            MlKem = mlKem;
+            Bundle = bundle;
+            Fingerprint = CrkCrypto.Fingerprint(bundle);
+        }
+
+        internal ECDiffieHellman Ecdh { get; }
+        internal MLKemPrivateKeyParameters MlKem { get; }
+
+        /// <summary>BLE で配る公開情報。秘密は含まない。</summary>
+        public byte[] Bundle { get; }
+
+        /// <summary>QR に載せる SHA-256(Bundle)。</summary>
+        public byte[] Fingerprint { get; }
+
+        public void Dispose() => Ecdh.Dispose();
+    }
+
+    public static byte[] Fingerprint(byte[] pcKeyBundle) => SHA256.HashData(pcKeyBundle);
+
+    /// <summary>PC 側: ペアリング用の鍵を作る。</summary>
+    public static PcPairingKeys CreatePcPairingKeys()
+    {
+        var ecdh = CreateEphemeralKey();
         try
         {
-            return HKDF.DeriveKey(HashAlgorithmName.SHA256, shared, KeySize, salt, InfoPair);
+            var generator = new MLKemKeyPairGenerator();
+            generator.Init(new MLKemKeyGenerationParameters(new SecureRandom(), MlKem768));
+            var pair = generator.GenerateKeyPair();
+
+            byte[] ek = ((MLKemPublicKeyParameters)pair.Public).GetEncoded();
+            if (ek.Length != MlKemPublicKeySize)
+                throw new CryptographicException("ML-KEM の公開鍵の長さが想定と違います。");
+
+            return new PcPairingKeys(ecdh, (MLKemPrivateKeyParameters)pair.Private,
+                Concat(ExportPublicKey(ecdh), ek));
+        }
+        catch
+        {
+            ecdh.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// スマホ側: PC の鍵の束へカプセル化し、PairingKey と PC へ送る鍵の束を作る。
+    /// **<paramref name="pcKeyBundle"/> は QR のハッシュと照合済みであること。**
+    /// 照合を飛ばすと、BLE に割り込んだ相手の鍵へカプセル化してしまう。
+    /// </summary>
+    public static byte[] DerivePhonePairingKey(byte[] pcKeyBundle, out byte[] phoneKeyBundle)
+    {
+        if (pcKeyBundle is null || pcKeyBundle.Length != PcKeyBundleSize)
+            throw new ArgumentException("PC の鍵の長さが不正です。", nameof(pcKeyBundle));
+
+        // ek の係数が範囲外なら FromEncoding が例外にする (FIPS 203 の入力検査)
+        var pcKem = MLKemPublicKeyParameters.FromEncoding(MlKem768, pcKeyBundle[EcdhPublicKeySize..]);
+        var encapsulator = new MLKemEncapsulator(MlKem768);
+        encapsulator.Init(new ParametersWithRandom(pcKem, new SecureRandom()));
+
+        byte[] ciphertext = new byte[encapsulator.EncapsulationLength];
+        byte[] kemSecret = new byte[encapsulator.SecretLength];
+        byte[] ecdhSecret = null;
+        try
+        {
+            encapsulator.Encapsulate(ciphertext, 0, ciphertext.Length, kemSecret, 0, kemSecret.Length);
+
+            using var ecdh = CreateEphemeralKey();
+            using (var peer = ImportPublicKey(pcKeyBundle.AsSpan(0, EcdhPublicKeySize)))
+                ecdhSecret = ecdh.DeriveRawSecretAgreement(peer);
+
+            phoneKeyBundle = Concat(ExportPublicKey(ecdh), ciphertext);
+            return CombinePairingKey(kemSecret, ecdhSecret, pcKeyBundle, phoneKeyBundle);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(shared);
+            CryptographicOperations.ZeroMemory(kemSecret);
+            if (ecdhSecret != null) CryptographicOperations.ZeroMemory(ecdhSecret);
+        }
+    }
+
+    /// <summary>PC 側: スマホから届いた鍵の束を開いて PairingKey を作る。</summary>
+    public static byte[] DerivePcPairingKey(PcPairingKeys keys, byte[] phoneKeyBundle)
+    {
+        if (keys is null) throw new ArgumentNullException(nameof(keys));
+        if (phoneKeyBundle is null || phoneKeyBundle.Length != PhoneKeyBundleSize)
+            throw new ArgumentException("スマホの鍵の長さが不正です。", nameof(phoneKeyBundle));
+
+        var decapsulator = new MLKemDecapsulator(MlKem768);
+        decapsulator.Init(keys.MlKem);
+
+        // ML-KEM の復号は失敗しない (暗号文が壊れていれば別の値が出るだけ = implicit rejection)。
+        // 改竄は確認コードと、その後のセッション確立の HMAC が食い違うことで表に出る。
+        byte[] kemSecret = new byte[decapsulator.SecretLength];
+        byte[] ecdhSecret = null;
+        try
+        {
+            decapsulator.Decapsulate(phoneKeyBundle, EcdhPublicKeySize, MlKemCiphertextSize,
+                kemSecret, 0, kemSecret.Length);
+
+            // 曲線上に無い点を渡された場合はここで例外になる (ImportPublicKey が検証する)
+            using (var peer = ImportPublicKey(phoneKeyBundle.AsSpan(0, EcdhPublicKeySize)))
+                ecdhSecret = keys.Ecdh.DeriveRawSecretAgreement(peer);
+
+            return CombinePairingKey(kemSecret, ecdhSecret, keys.Bundle, phoneKeyBundle);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(kemSecret);
+            if (ecdhSecret != null) CryptographicOperations.ZeroMemory(ecdhSecret);
+        }
+    }
+
+    /// <summary>
+    /// 2 つの共有秘密を HKDF でまとめる。salt に双方の鍵の束 (ML-KEM の ek と暗号文を含む) の
+    /// ハッシュを入れ、やり取り全体に鍵を結び付ける。
+    ///
+    /// ECDH の生の共有秘密を取り出し、HKDF は明示的に掛ける。
+    /// DeriveKeyFromHash 系は HKDF ではないので使わない。
+    /// </summary>
+    static byte[] CombinePairingKey(byte[] kemSecret, byte[] ecdhSecret, byte[] pcKeyBundle, byte[] phoneKeyBundle)
+    {
+        byte[] salt = SHA256.HashData(Concat(InfoPair, pcKeyBundle, phoneKeyBundle));
+        byte[] ikm = Concat(kemSecret, ecdhSecret);
+        try
+        {
+            return HKDF.DeriveKey(HashAlgorithmName.SHA256, ikm, KeySize, salt, InfoPair);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(ikm);
         }
     }
 
@@ -212,14 +372,12 @@ internal static class CrkCrypto
 
         try
         {
-            using var a = CreateEphemeralKey();
-            using var b = CreateEphemeralKey();
-            byte[] aPub = ExportPublicKey(a);
-            byte[] bPub = ExportPublicKey(b);
-
-            byte[] k1 = DerivePairingKey(a, ImportPublicKey(bPub), aPub, bPub);
-            byte[] k2 = DerivePairingKey(b, ImportPublicKey(aPub), aPub, bPub);
-            report.Append($"ECDH+HKDF={(FixedTimeEquals(k1, k2) ? "OK" : "NG")} ");
+            // ペアリング (v5) の両側をこの端末の上で通す。BouncyCastle の ML-KEM が
+            // トリミングや AOT で壊れていないかを実機で確かめるためのもの。
+            using var pc = CreatePcPairingKeys();
+            byte[] k1 = DerivePhonePairingKey(pc.Bundle, out byte[] phoneBundle);
+            byte[] k2 = DerivePcPairingKey(pc, phoneBundle);
+            report.Append($"ECDH+ML-KEM-768+HKDF={(FixedTimeEquals(k1, k2) ? "OK" : "NG")} ");
             report.Append($"confirm={DeriveConfirmCode(k1)} ");
 
             byte[] session = DeriveSessionKey(k1, RandomBytes(NonceSize), RandomBytes(NonceSize));

@@ -1,4 +1,6 @@
-﻿namespace Phone.Ble;
+﻿using Phone.Ble.Security;
+
+namespace Phone.Ble;
 
 /// <summary>
 /// Goal.md で定義した BLE プロトコルの定数。
@@ -42,35 +44,40 @@ internal static class CrkProtocol
     /// 食い違ったまま読むと PC 名がずれて化けるだけなので、接続を中止する。
     /// 版ごとの変更点は PC 側の CrkProtocol.ProtocolVersion に書いてある。
     /// </summary>
-    public const int ProtocolVersion = 4;
+    public const int ProtocolVersion = 5;
 
     // Auth opcode (Central <-> Peripheral)
+    //
+    // ペアリング (v5、ECDH + ML-KEM-768) は鍵が 1 PDU に収まらないので分割して運ぶ。
+    // 手順と枠は PC 側の CrkProtocol と PairingTransfer に書いてある。
+    // v4 までの 0x01 (ECDH の公開鍵だけを 1 回で送る要求) は廃止した。
 
     /// <summary>
-    /// ペアリング要求 (Phone -> PC, Write)。
-    ///   [0] opcode / [1..64] スマホの ECDH 公開鍵 (X||Y) / [65..] 端末名 (UTF-8, 任意)
+    /// ペアリング応答 (PC -> Phone, Notify)。[0] opcode / [1] status / [2..17] デバイスID
+    /// スマホの鍵の束の最後の断片への応答。途中の手順で失敗したときもこれが返る。
     /// </summary>
-    public const byte OpPairRequest = 0x01;
-
-    /// <summary>ペアリング応答 (PC -> Phone, Notify)。[0] opcode / [1] status</summary>
     public const byte OpPairResponse = 0x02;
 
     public const byte PairOk = 0x00;
     public const byte PairNotPairing = 0x01;
     public const byte PairBadRequest = 0x02;
+    public const byte PairUnsupported = 0x03;
 
-    public const int PublicKeySize = 64;
+    public const byte OpPairKeyRead = PairingTransfer.OpKeyRead;
+    public const byte OpPairKeyChunk = PairingTransfer.OpKeyChunk;
+    public const byte OpPairUpload = PairingTransfer.OpUpload;
+    public const byte OpPairUploadAck = PairingTransfer.OpUploadAck;
 
-    /// <summary>端末名の最大バイト数。MTU 交渉に失敗しても収まるよう控えめにする。</summary>
+    /// <summary>端末名の最大バイト数。PC は 64 バイトまで受け付ける。</summary>
     public const int MaxDeviceNameBytes = 48;
 
-    public static byte[] PairRequest(byte[] publicKey, string deviceName)
+    /// <summary>PC へ送る束: スマホの鍵の束 || 端末名 (UTF-8, 任意)。</summary>
+    public static byte[] PairUploadPayload(byte[] phoneKeyBundle, string deviceName)
     {
         byte[] name = EncodeUtf8(deviceName, MaxDeviceNameBytes);
-        var payload = new byte[1 + publicKey.Length + name.Length];
-        payload[0] = OpPairRequest;
-        publicKey.CopyTo(payload, 1);
-        name.CopyTo(payload, 1 + publicKey.Length);
+        var payload = new byte[phoneKeyBundle.Length + name.Length];
+        phoneKeyBundle.CopyTo(payload, 0);
+        name.CopyTo(payload, phoneKeyBundle.Length);
         return payload;
     }
 

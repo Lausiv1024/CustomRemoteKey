@@ -20,13 +20,11 @@ namespace CustomRemoteKey.Ble
         // ------------------------------------------------------------------
 
         /// <summary>
-        /// ペアリング要求 (Phone -> PC, Write)。
-        ///   [0] opcode / [1..64] スマホの ECDH 公開鍵 (X||Y) / [65..] 端末名 (UTF-8, 任意)
-        ///
-        /// 端末名は PC 側の登録名の初期値にするだけのもので、この時点では未認証。
-        /// ユーザーが確認コードを照合する画面で書き換えられる。
+        /// v4 までのペアリング要求 (ECDH の公開鍵だけを 1 回で送る形)。**v5 で廃止。**
+        /// 来たら <see cref="PairUnsupported"/> で断る。ECDH だけの鍵合意は
+        /// 量子計算機で解かれうるので、受け付ける経路を残さない。
         /// </summary>
-        public const byte OpPairRequest = 0x01;
+        public const byte OpPairRequestV1 = 0x01;
 
         /// <summary>
         /// ペアリング応答 (PC -> Phone, Notify)。
@@ -34,19 +32,34 @@ namespace CustomRemoteKey.Ble
         ///
         /// デバイスIDは PC が採番する。Phase 5c の HELLO でスマホがこれを名乗り、
         /// PC はどの PairingKey で検証すべきかを引ける。
+        /// v5 では、スマホの鍵の束の最後の断片 (0x0A) への応答としてこれが返る。
+        /// 途中で失敗したときも、どの手順の応答待ちであってもこれで返す。
         /// </summary>
         public const byte OpPairResponse = 0x02;
 
         // PairResponse の status
         public const byte PairOk = 0x00;
         public const byte PairNotPairing = 0x01;   // PC がペアリング画面を開いていない
-        public const byte PairBadRequest = 0x02;   // 長さ不足・公開鍵が曲線上にない など
+        public const byte PairBadRequest = 0x02;   // 長さ不足・公開鍵が曲線上にない・断片の順序違い など
+        public const byte PairUnsupported = 0x03;  // 廃止した v1 のペアリング要求
 
-        /// <summary>P-256 の公開鍵を X||Y の生バイトで扱うときの長さ。</summary>
-        public const int PublicKeySize = 64;
-
-        /// <summary>ペアリング要求の最小長。opcode + 公開鍵。</summary>
-        public const int PairRequestMinLength = 1 + PublicKeySize;
+        // ------------------------------------------------------------------
+        // ペアリング v5 (ECDH + ML-KEM-768)。鍵が 1 PDU に収まらないので分割して運ぶ。
+        //
+        //   1. Phone -> PC  PAIR_KEY_READ  [0x08][offset]                 を繰り返し、
+        //      PC -> Phone  PAIR_KEY_CHUNK [0x09][offset][total][data]    で PcKeyBundle を受け取る
+        //   2. スマホは SHA-256(PcKeyBundle) を QR の値と照合する
+        //   3. Phone -> PC  PAIR_UPLOAD    [0x0A][offset][total][data]    で
+        //      PhoneKeyBundle || 端末名 (UTF-8) を送る。途中の断片には
+        //      PC -> Phone  PAIR_UPLOAD_ACK [0x0B][次の offset] が、最後の断片には PAIR_RESPONSE が返る
+        //
+        // offset / total はビッグエンディアン 2 バイト。枠の組み立てと検査は PairingTransfer にある。
+        // 端末名は PC 側の登録名の初期値にするだけのもので、この時点では未認証。
+        // ------------------------------------------------------------------
+        public const byte OpPairKeyRead = PairingTransfer.OpKeyRead;
+        public const byte OpPairKeyChunk = PairingTransfer.OpKeyChunk;
+        public const byte OpPairUpload = PairingTransfer.OpUpload;
+        public const byte OpPairUploadAck = PairingTransfer.OpUploadAck;
 
         public static byte[] PairResponse(byte status) => new byte[] { OpPairResponse, status };
 
@@ -218,6 +231,9 @@ namespace CustomRemoteKey.Ble
         /// スマホは読んだ版がこれと違えば接続を中止する。黙って解釈すると
         /// PC 名がずれて化けるだけで、原因が分からなくなる。
         ///
+        /// 5: ペアリングを P-256 ECDH + ML-KEM-768 のハイブリッドにした (耐量子化)。
+        ///    QR は CRK2 になり、鍵は Auth で分割して運ぶ (0x08〜0x0B)。v1 の 0x01 は廃止。
+        ///    セッション確立と Control/State の暗号化は変えていない。
         /// 4: 相対値 (0x04) の delta の意味を変えた。中央からの振れ量 (ジョグの速さ) から、
         ///    タッチ開始点からの移動ノッチ数の差分 (10dp = 1 ノッチ) になった。
         ///    同じバイト列でも解釈が違うので、v3 と混ぜてはいけない。
@@ -227,7 +243,7 @@ namespace CustomRemoteKey.Ble
         ///    デバイスに依らない値だけを載せる形にしたため。
         /// 1: 最初の版。
         /// </summary>
-        public const int ProtocolVersion = 4;
+        public const int ProtocolVersion = 5;
 
         /// <summary>
         /// ラベルの最大バイト数。ボタンの見出しとして読める長さの上限であって、

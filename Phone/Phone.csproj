@@ -23,8 +23,8 @@
 		<ApplicationIdGuid>00b5b725-4973-48af-93e4-cee2dc98f6c3</ApplicationIdGuid>
 
 		<!-- Versions -->
-		<ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
-		<ApplicationVersion>1</ApplicationVersion>
+		<ApplicationDisplayVersion>1.0.1</ApplicationDisplayVersion>
+		<ApplicationVersion>2</ApplicationVersion>
 
 		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">15.0</SupportedOSPlatformVersion>
 		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">26.0</SupportedOSPlatformVersion>
@@ -87,6 +87,11 @@
 	  <PackageReference Include="CommunityToolkit.Maui" Version="15.0.1" />
 	  <!-- BLE は Central 側としてのみ使う (PC が Peripheral)。Phase 2 以降で利用する。 -->
 	  <PackageReference Include="Plugin.BLE" Version="3.2.1" />
+	  <!-- ペアリングの ML-KEM-768 (FIPS 203)。BCL の MLKem は Android では使えない。
+	       **PC 側 (Desktop.csproj) と同じ版にすること。** 純粋なマネージド実装なので
+	       iOS でもそのまま動く。トリミング後に実機で動くかは CrkCrypto.SelfTest で確かめられるが、
+	       今は画面のどこからも呼んでいない (呼ぶ口を作るか、実機でペアリングして確かめること)。 -->
+	  <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
 	</ItemGroup>
 
 </Project>

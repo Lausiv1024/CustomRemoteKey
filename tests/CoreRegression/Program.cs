@@ -182,6 +182,42 @@ Test("press: reassignment releases original behaviour and context", () => {
 Test("press: unassigned and unknown releases do nothing", () => {
  var t=new PressedButtonTracker(); t.Press(k,null); t.Release(k); Check(t.Count==0,"unassigned tracked");
 });
+// ペアリングの登録先 (旧方式の鍵からの移行)
+AppConfig PairedConfig(out DeviceConfig legacy, out DeviceConfig other) {
+ var c=new AppConfig();
+ legacy=DeviceConfig.CreateDefault("old"); legacy.PairingKey="AAAA"; legacy.PairingVersion=0;
+ legacy.Profiles[0].Cols=3; legacy.LargeGrid=true;
+ other=DeviceConfig.CreateDefault("other"); other.PairingKey="BBBB"; other.PairingVersion=DeviceConfig.HybridPairingVersion;
+ c.Devices.Add(legacy); c.Devices.Add(other); return c;
+}
+Test("pairing registration: replace keeps layout and retires old key", () => {
+ var c=PairedConfig(out var legacy, out var other); var oldId=legacy.Id; var profiles=legacy.Profiles; var newId=Guid.NewGuid();
+ var t=PairingRegistration.Apply(c,newId,"renamed","ADDR","NEWKEY",oldId,out var retired);
+ Check(ReferenceEquals(t,legacy),"not replaced in place");
+ Check(c.Devices.Count==2,"device added instead of replaced");
+ Check(ReferenceEquals(t.Profiles,profiles) && t.Profiles[0].Cols==3 && t.LargeGrid,"layout lost");
+ Check(t.Id==newId && t.PairingKey=="NEWKEY" && t.Name=="renamed" && t.BleAddress=="ADDR","fields");
+ Check(t.PairingVersion==DeviceConfig.HybridPairingVersion,"version");
+ Check(retired==oldId,"retired id");
+ Check(!c.Devices.Any(d=>d.PairingKey=="AAAA"),"old key still in config");
+ Check(other.PairingKey=="BBBB","other device touched");
+});
+Test("pairing registration: without replace adds a new device", () => {
+ var c=PairedConfig(out var legacy, out _);
+ var t=PairingRegistration.Apply(c,Guid.NewGuid(),"new","ADDR","NEWKEY",null,out var retired);
+ Check(c.Devices.Count==3 && !ReferenceEquals(t,legacy) && retired==null,"should add");
+ Check(legacy.PairingKey=="AAAA","legacy changed");
+});
+Test("pairing registration: vanished target falls back to adding", () => {
+ var c=PairedConfig(out _, out _);
+ var t=PairingRegistration.Apply(c,Guid.NewGuid(),"new","ADDR","K",Guid.NewGuid(),out var retired);
+ Check(c.Devices.Count==3 && retired==null && t.PairingKey=="K","fallback");
+});
+Test("pairing registration: unpaired placeholder is promoted, never 'replaced'", () => {
+ var c=new AppConfig(); var placeholder=DeviceConfig.CreateDefault("p"); c.Devices.Add(placeholder);
+ var t=PairingRegistration.Apply(c,Guid.NewGuid(),"n","A","K",placeholder.Id,out var retired);
+ Check(ReferenceEquals(t,placeholder) && c.Devices.Count==1 && retired==null,"placeholder");
+});
 RuntimeRegression.Run(Test, Check);
 Console.WriteLine($"{passed} passed, {failed} failed"); return failed==0 ? 0 : 1;
 

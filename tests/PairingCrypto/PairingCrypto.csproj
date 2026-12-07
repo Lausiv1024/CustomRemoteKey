@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- ペアリング v5 (P-256 ECDH + ML-KEM-768) の回帰テスト。
+       PC 側とスマホ側の CrkCrypto / PairingTransfer / PairingQr を**両方**読み込み、
+       片側ずつ別々に書かれた実装が噛み合うことを確かめる。
+       Windows の CNG (BCL の MLKem) と突き合わせるため Windows の TFM にしている。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- BCL の MLKem は .NET 10 では試験的 API 扱い -->
+    <NoWarn>$(NoWarn);SYSLIB5006</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../CustomRemoteKey/Ble/Security/CrkCrypto.cs" Link="Pc/CrkCrypto.cs" />
+    <Compile Include="../../CustomRemoteKey/Ble/Security/PairingTransfer.cs" Link="Pc/PairingTransfer.cs" />
+    <Compile Include="../../CustomRemoteKey/Ble/Security/PairingQr.cs" Link="Pc/PairingQr.cs" />
+    <Compile Include="../../Phone/Ble/Security/CrkCrypto.cs" Link="Phone/CrkCrypto.cs" />
+    <Compile Include="../../Phone/Ble/Security/PairingTransfer.cs" Link="Phone/PairingTransfer.cs" />
+    <Compile Include="../../Phone/Ble/Security/PairingQr.cs" Link="Phone/PairingQr.cs" />
+  </ItemGroup>
+</Project>

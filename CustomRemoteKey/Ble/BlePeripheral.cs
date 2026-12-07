@@ -220,11 +220,23 @@ namespace CustomRemoteKey.Ble
         byte[] _infoPayload;
 
         /// <summary>
-        /// ペアリング画面が開いている間だけ設定される。受け取ったスマホの公開鍵を渡し、
-        /// 戻り値をそのまま PAIR_RESPONSE の status として返す。
+        /// ペアリング画面が開いている間だけ設定される。受け取ったスマホの鍵の束
+        /// (PhoneKeyBundle) と端末名を渡し、戻り値をそのまま PAIR_RESPONSE として返す。
         /// null のときはペアリング要求を拒否する。
         /// </summary>
         Func<byte[], string, PairingResult> _pairingHandler;
+
+        /// <summary>ペアリング中に配る PC の鍵の束 (公開情報)。QR にはこのハッシュが載る。</summary>
+        byte[] _pairingKeyBundle;
+
+        /// <summary>
+        /// スマホから分割して届く鍵の束を組み立てる。<see cref="_pairingGate"/> で守る。
+        /// 組み立て中の接続 (<see cref="_uploadOwner"/>) 以外からの続きは受け付けない。
+        /// </summary>
+        readonly PairingUploadAssembler _upload =
+            new PairingUploadAssembler(PairingTransfer.MinUploadLength, PairingTransfer.MaxUploadLength);
+        string _uploadOwner;
+        readonly object _pairingGate = new object();
 
         /// <summary>
         /// 接続中のスマホごとのセッション状態。GattSession.DeviceId.Id で引く。
@@ -521,19 +533,35 @@ namespace CustomRemoteKey.Ble
 
         /// <summary>
         /// ペアリングの受け入れを開始する。ペアリング画面が開いている間だけ有効。
-        /// ハンドラは (スマホの公開鍵, スマホが名乗った端末名) を受け取り、
+        /// <paramref name="pcKeyBundle"/> はスマホに配る PC の鍵の束 (公開情報)。
+        /// ハンドラは (スマホの鍵の束, スマホが名乗った端末名) を受け取り、
         /// 受理するかどうかと採番したデバイスIDを返す。
         /// </summary>
-        public void BeginPairing(Func<byte[], string, PairingResult> handler)
+        public void BeginPairing(byte[] pcKeyBundle, Func<byte[], string, PairingResult> handler)
         {
-            _pairingHandler = handler;
+            if (pcKeyBundle == null || pcKeyBundle.Length != CrkCrypto.PcKeyBundleSize)
+                throw new ArgumentException("PC の鍵の束の長さが不正です。", nameof(pcKeyBundle));
+
+            lock (_pairingGate)
+            {
+                _upload.Clear();
+                _uploadOwner = null;
+                _pairingKeyBundle = pcKeyBundle;
+                _pairingHandler = handler;
+            }
             Report("ペアリングの受け入れを開始しました。");
         }
 
         public void EndPairing()
         {
-            if (_pairingHandler == null) return;
-            _pairingHandler = null;
+            lock (_pairingGate)
+            {
+                _upload.Clear();
+                _uploadOwner = null;
+                if (_pairingHandler == null) return;
+                _pairingHandler = null;
+                _pairingKeyBundle = null;
+            }
             Report("ペアリングの受け入れを終了しました。");
         }
 
@@ -574,8 +602,16 @@ namespace CustomRemoteKey.Ble
             {
                 switch (data[0])
                 {
-                    case CrkProtocol.OpPairRequest:
-                        await HandlePairRequestAsync(data);
+                    case CrkProtocol.OpPairRequestV1:
+                        // ECDH だけのペアリングは受け付けない。古いスマホアプリにはこれで伝わる。
+                        Report("廃止した v1 のペアリング要求を拒否しました。スマホのアプリを更新してください。");
+                        await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairUnsupported), gattSession);
+                        break;
+                    case CrkProtocol.OpPairKeyRead:
+                        await HandlePairKeyReadAsync(gattSession, data);
+                        break;
+                    case CrkProtocol.OpPairUpload:
+                        await HandlePairUploadAsync(gattSession, data);
                         break;
                     case CrkProtocol.OpHello:
                         await HandleHelloAsync(gattSession, data);
@@ -873,6 +909,17 @@ namespace CustomRemoteKey.Ble
             if (args.Status != GattSessionStatus.Closed) return;
 
             string key = SessionKeyOf(sender);
+
+            // 組み立て中のペアリングの断片を、切れた接続のぶんだけ捨てる
+            lock (_pairingGate)
+            {
+                if (_uploadOwner == key)
+                {
+                    _upload.Clear();
+                    _uploadOwner = null;
+                }
+            }
+
             ClientSession session;
             lock (_sessions)
             {
@@ -886,49 +933,142 @@ namespace CustomRemoteKey.Ble
             Report("接続が切れたのでセッションを破棄しました。");
         }
 
-        async Task HandlePairRequestAsync(byte[] data)
+        // ------------------------------------------------------------------
+        // ペアリング v5: 鍵の束を分割して運ぶ (PairingTransfer 参照)
+        //
+        // ペアリング画面を開いていないときの要求は受け付けない。
+        // 総当たりでペアリングを仕掛けられないようにするための線引き。
+        // 応答は必ず要求してきた接続にだけ返す。複数の手順に分かれたので、
+        // 宛先を絞らないと別の接続の待ち受けに断片が紛れ込む。
+        // ------------------------------------------------------------------
+
+        /// <summary>PAIR_KEY_READ に PC の鍵の束の断片で答える。</summary>
+        async Task HandlePairKeyReadAsync(GattSession gattSession, byte[] data)
         {
-            var handler = _pairingHandler;
-            if (handler == null)
+            byte[] bundle;
+            lock (_pairingGate) bundle = _pairingKeyBundle;
+
+            if (bundle == null)
             {
-                // ペアリング画面を開いていないときの要求は受け付けない。
-                // 総当たりでペアリングを仕掛けられないようにするための線引き。
-                Report("ペアリング画面が開いていないため、ペアリング要求を拒否しました。");
-                await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairNotPairing));
+                Report("ペアリング画面が開いていないため、鍵の要求を拒否しました。");
+                await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairNotPairing), gattSession);
                 return;
             }
 
-            if (data.Length < CrkProtocol.PairRequestMinLength)
-            {
-                Report(string.Format("ペアリング要求が短すぎます ({0} バイト)。", data.Length));
-                await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairBadRequest));
-                return;
-            }
-
-            var publicKey = new byte[CrkProtocol.PublicKeySize];
-            Array.Copy(data, 1, publicKey, 0, publicKey.Length);
-
-            int nameLength = data.Length - CrkProtocol.PairRequestMinLength;
-            string deviceName = nameLength > 0
-                ? System.Text.Encoding.UTF8.GetString(data, CrkProtocol.PairRequestMinLength, nameLength)
+            byte[] chunk = PairingTransfer.TryParseKeyRead(data, out int offset)
+                ? PairingTransfer.BuildKeyChunk(bundle, offset, PairingTransfer.ChunkCapacity(MaxPduOf(gattSession)))
                 : null;
 
+            if (chunk == null)
+            {
+                Report(string.Format("鍵の要求が不正です ({0} バイト)。", data.Length));
+                await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairBadRequest), gattSession);
+                return;
+            }
+
+            if (offset == 0) Report("スマホが PC の鍵を読み始めました。");
+            await NotifyAuthAsync(chunk, gattSession);
+        }
+
+        /// <summary>
+        /// PAIR_UPLOAD を受け取る。途中なら ACK、揃ったら鍵を導出して PAIR_RESPONSE を返す。
+        /// </summary>
+        async Task HandlePairUploadAsync(GattSession gattSession, byte[] data)
+        {
+            string key = SessionKeyOf(gattSession);
+
+            // 切断の検知 (途中経過の破棄) のために監視を付けておく。
+            // 作るのは未認証のセッション枠なので、これで何かが通るようになることはない。
+            GetOrCreateSession(key, gattSession);
+
+            Func<byte[], string, PairingResult> handler;
+            PairingUploadAssembler.Result result;
+            byte[] completed = null;
+            int next = 0;
+
+            lock (_pairingGate)
+            {
+                handler = _pairingHandler;
+                if (handler == null)
+                {
+                    result = PairingUploadAssembler.Result.Rejected;
+                }
+                else if (!PairingTransfer.TryParseUpload(data, out int offset, out int total, out byte[] chunk))
+                {
+                    _upload.Clear();
+                    _uploadOwner = null;
+                    result = PairingUploadAssembler.Result.Rejected;
+                }
+                else if (offset != 0 && _uploadOwner != key)
+                {
+                    // 別の接続が組み立て中の束の続きを送ってきた。続きは受け付けない。
+                    // (offset 0 なら誰からでも始め直せる。ペアリング画面を開いている間だけの話なので許容している)
+                    result = PairingUploadAssembler.Result.Rejected;
+                }
+                else
+                {
+                    if (offset == 0) _uploadOwner = key;
+                    result = _upload.Accept(offset, total, chunk);
+                    next = _upload.Received;
+
+                    if (result == PairingUploadAssembler.Result.Complete)
+                        completed = _upload.Completed;
+                    if (result != PairingUploadAssembler.Result.Partial)
+                        _uploadOwner = null;
+                }
+            }
+
+            if (handler == null)
+            {
+                Report("ペアリング画面が開いていないため、ペアリング要求を拒否しました。");
+                await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairNotPairing), gattSession);
+                return;
+            }
+
+            if (result == PairingUploadAssembler.Result.Rejected)
+            {
+                Report(string.Format("スマホの鍵の断片が不正なので破棄しました ({0} バイト)。", data.Length));
+                await NotifyAuthAsync(CrkProtocol.PairResponse(CrkProtocol.PairBadRequest), gattSession);
+                return;
+            }
+
+            if (result == PairingUploadAssembler.Result.Partial)
+            {
+                await NotifyAuthAsync(PairingTransfer.BuildUploadAck(next), gattSession);
+                return;
+            }
+
+            byte[] phoneKeyBundle = completed.AsSpan(0, CrkCrypto.PhoneKeyBundleSize).ToArray();
+            string deviceName = PairingTransfer.ExtractDeviceName(completed);
             Report(string.Format("ペアリング要求を受信しました。端末名: {0}", deviceName ?? "(なし)"));
 
-            PairingResult result;
+            PairingResult pairing;
             try
             {
-                result = handler(publicKey, deviceName);
+                pairing = handler(phoneKeyBundle, deviceName);
             }
             catch (Exception ex)
             {
                 Report("ペアリングの処理で例外: " + ex.Message);
-                result = PairingResult.Reject(CrkProtocol.PairBadRequest);
+                pairing = PairingResult.Reject(CrkProtocol.PairBadRequest);
             }
 
-            await NotifyAuthAsync(result.Status == CrkProtocol.PairOk
-                ? CrkProtocol.PairResponse(result.Status, result.DeviceId)
-                : CrkProtocol.PairResponse(result.Status));
+            await NotifyAuthAsync(pairing.Status == CrkProtocol.PairOk
+                ? CrkProtocol.PairResponse(pairing.Status, pairing.DeviceId)
+                : CrkProtocol.PairResponse(pairing.Status), gattSession);
+        }
+
+        static int MaxPduOf(GattSession gattSession)
+        {
+            try
+            {
+                return gattSession?.MaxPduSize ?? 23;
+            }
+            catch (Exception)
+            {
+                // 切断直後などで取れなければ、どの接続でも通る最小値に合わせる
+                return 23;
+            }
         }
 
         /// <summary>

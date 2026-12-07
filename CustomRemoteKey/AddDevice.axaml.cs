@@ -1,7 +1,9 @@
-using CustomRemoteKey.Ble;
+﻿using CustomRemoteKey.Ble;
 using CustomRemoteKey.Ble.Security;
+using CustomRemoteKey.Model;
 using QRCoder;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using Avalonia.Controls;
@@ -19,21 +21,26 @@ namespace CustomRemoteKey
     /// ユーザーが意図していないときに勝手にペアリングされることはない。
     ///
     /// 流れ:
-    ///   1. エフェメラルな ECDH 鍵ペアを作り、公開鍵と BLE アドレスを QR で表示する
-    ///   2. スマホが QR を読み、自分の公開鍵を Auth へ書き込む
-    ///   3. 双方が共有秘密から PairingKey を導出し、そこから 6 桁の確認コードを作る
+    ///   1. エフェメラルな ECDH 鍵ペアと ML-KEM-768 鍵ペアを作り、その公開鍵の束の
+    ///      ハッシュと BLE アドレスを QR で表示する (プロトコル v5、耐量子のハイブリッド)
+    ///   2. スマホが QR を読み、BLE で鍵の束を受け取ってハッシュを照合し、
+    ///      ML-KEM の暗号文と自分の ECDH 公開鍵を Auth へ書き込む
+    ///   3. 双方が 2 つの共有秘密から PairingKey を導出し、そこから 6 桁の確認コードを作る
     ///   4. 両画面のコードが一致していることをユーザーが目視で確認する
     ///   5. 一致していれば PairingKey を設定ファイルへ保存する
     /// </summary>
     public partial class AddDevice : Window
     {
-        ECDiffieHellman ecdh;
-        byte[] pcPublicKey;
+        CrkCrypto.PcPairingKeys pairingKeys;
         string bleAddress;
 
         // 確認待ちのペアリング結果。ユーザーが「一致する」を押すまで保存しない。
         byte[] pendingPairingKey;
         Guid pendingDeviceId;
+
+        // 「登録先」の選択肢。添字は TargetBox の項目と揃える。先頭は null (新しく追加)。
+        readonly List<DeviceConfig> targets = new List<DeviceConfig>();
+        string suggestedName;
 
         static BlePeripheral Ble => MainWindow.Instance?.Ble;
 
@@ -55,13 +62,12 @@ namespace CustomRemoteKey
                 return;
             }
 
-            ecdh = CrkCrypto.CreateEphemeralKey();
-            pcPublicKey = CrkCrypto.ExportPublicKey(ecdh);
             bleAddress = PairingQr.FormatAddress(ble.BluetoothAddress);
 
             try
             {
-                QRImg.Source = RenderQr(PairingQr.Build(pcPublicKey, ble.BluetoothAddress));
+                pairingKeys = CrkCrypto.CreatePcPairingKeys();
+                QRImg.Source = RenderQr(PairingQr.Build(pairingKeys.Fingerprint, ble.BluetoothAddress));
             }
             catch (Exception ex)
             {
@@ -70,29 +76,29 @@ namespace CustomRemoteKey
             }
 
             AddressText.Text = PairingQr.ToDisplayAddress(bleAddress);
-            ble.BeginPairing(OnPairRequested);
+            ble.BeginPairing(pairingKeys.Bundle, OnPairRequested);
         }
 
         /// <summary>
         /// スマホからペアリング要求が届いたとき。BLE のスレッドから呼ばれる。
         /// </summary>
-        PairingResult OnPairRequested(byte[] phonePublicKey, string deviceName)
+        PairingResult OnPairRequested(byte[] phoneKeyBundle, string deviceName)
         {
             // 「やり直す」でこのフィールドは差し替わる。BLE のスレッドから読むので、
             // 途中で null にされないよう先に取り出しておく。
-            var self = ecdh;
-            var selfPublicKey = pcPublicKey;
-            if (self == null || selfPublicKey == null)
+            var keys = pairingKeys;
+            if (keys == null)
                 return PairingResult.Reject(CrkProtocol.PairNotPairing);
 
             byte[] pairingKey;
             try
             {
-                // 曲線上に無い点を渡された場合はここで例外になる (ImportPublicKey が検証する)
-                using (var peer = CrkCrypto.ImportPublicKey(phonePublicKey))
-                {
-                    pairingKey = CrkCrypto.DerivePairingKey(self, peer, selfPublicKey, phonePublicKey);
-                }
+                pairingKey = CrkCrypto.DerivePcPairingKey(keys, phoneKeyBundle);
+            }
+            catch (ObjectDisposedException)
+            {
+                // 導出の途中で「やり直す」や画面を閉じる操作が入った
+                return PairingResult.Reject(CrkProtocol.PairNotPairing);
             }
             catch (Exception ex)
             {
@@ -115,7 +121,9 @@ namespace CustomRemoteKey
 
             // スマホが名乗った名前は、この時点ではまだ認証されていない。
             // 登録名の初期値として使うだけで、ユーザーが書き換えられる。
-            DeviceNameBox.Text = string.IsNullOrWhiteSpace(deviceName) ? "スマートフォン" : deviceName.Trim();
+            suggestedName = string.IsNullOrWhiteSpace(deviceName) ? "スマートフォン" : deviceName.Trim();
+            DeviceNameBox.Text = suggestedName;
+            PopulateTargets();
 
             Guide.Text = "スマホに表示されている6桁のコードと見比べてください。\n"
                        + "一致していなければ登録せず、やり直してください。";
@@ -134,11 +142,72 @@ namespace CustomRemoteKey
             string name = DeviceNameBox.Text.Trim();
             if (name.Length == 0) name = "スマートフォン";
 
+            var replace = SelectedTarget;
             MainWindow.Instance.RegisterPairedDevice(
-                pendingDeviceId, name, bleAddress, Convert.ToBase64String(pendingPairingKey));
-            Console.WriteLine("デバイスを登録しました: {0} ({1})", name, pendingDeviceId);
+                pendingDeviceId, name, bleAddress, Convert.ToBase64String(pendingPairingKey), replace?.Id);
+            Console.WriteLine("デバイスを登録しました: {0} ({1}){2}", name, pendingDeviceId,
+                replace != null ? " ※ 既存のデバイスの設定を引き継ぎ" : "");
 
             Close();
+        }
+
+        DeviceConfig SelectedTarget
+        {
+            get
+            {
+                int index = TargetBox.SelectedIndex;
+                return index >= 0 && index < targets.Count ? targets[index] : null;
+            }
+        }
+
+        /// <summary>
+        /// 「登録先」の選択肢を作る。ペアリング済みのデバイスが無ければ出さない。
+        ///
+        /// 既定は「新しく追加」。ただしペアリング済みが旧方式の 1 台だけのときは、
+        /// 同じスマホでの移行とみなしてそれを選んでおく (画面に出るので取り違えれば直せる)。
+        /// 別のスマホの項目を誤って置き換えると、そのスマホは繋がらなくなる
+        /// (設定は残るので、そのスマホでペアリングし直せば戻る)。
+        /// </summary>
+        void PopulateTargets()
+        {
+            targets.Clear();
+            var items = new List<string>();
+
+            targets.Add(null);
+            items.Add("新しいデバイスとして追加");
+
+            var paired = MainWindow.Instance?.PairedDevices ?? Array.Empty<DeviceConfig>();
+            foreach (var device in paired)
+            {
+                targets.Add(device);
+                bool legacy = device.PairingVersion < DeviceConfig.HybridPairingVersion;
+                items.Add(string.Format("「{0}」を置き換える{1}", device.Name, legacy ? " (旧方式の鍵)" : ""));
+            }
+
+            TargetBox.ItemsSource = items;
+            TargetPanel.IsVisible = paired.Count > 0;
+
+            bool singleLegacy = paired.Count == 1 && paired[0].PairingVersion < DeviceConfig.HybridPairingVersion;
+            TargetBox.SelectedIndex = singleLegacy ? 1 : 0;
+            UpdateTargetNote();
+        }
+
+        void TargetBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!ConfirmPanel.IsVisible) return;
+
+            // 置き換えるなら今の名前を、新しく足すならスマホが名乗った名前を初期値にする
+            var target = SelectedTarget;
+            DeviceNameBox.Text = target != null ? target.Name : suggestedName;
+            UpdateTargetNote();
+        }
+
+        void UpdateTargetNote()
+        {
+            TargetNote.Text = SelectedTarget != null
+                ? "ボタンとスライダーの設定はそのまま引き継ぎます。置き換え前の鍵は使えなくなるので、"
+                  + "そのデバイスとして繋いでいたスマホは、このスマホでなければ繋がらなくなります。"
+                : "新しいデバイスとして、初期状態のボタン配置で追加します。";
         }
 
         /// <summary>
@@ -150,6 +219,7 @@ namespace CustomRemoteKey
             Cleanup();
 
             ConfirmPanel.IsVisible = false;
+            TargetPanel.IsVisible = false;
             QrPanel.IsVisible = true;
             Guide.Text = "スマホの「設定 > PCの追加」からこの QR を読み取ってください。";
 
@@ -166,9 +236,8 @@ namespace CustomRemoteKey
                 pendingPairingKey = null;
             }
 
-            ecdh?.Dispose();
-            ecdh = null;
-            pcPublicKey = null;
+            pairingKeys?.Dispose();
+            pairingKeys = null;
         }
 
         /// <summary>

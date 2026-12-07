@@ -10,6 +10,15 @@ internal sealed class PairedPc
     public string Name { get; init; }
     public string BleAddress { get; init; }
     public byte[] PairingKey { get; init; }
+
+    /// <summary>
+    /// PairingKey をどの方式のペアリングで作ったか。0 = ECDH だけ (v1)、
+    /// 2 = ECDH + ML-KEM-768 のハイブリッド。PC 側の DeviceConfig.PairingVersion と同じ値。
+    /// </summary>
+    public int PairingVersion { get; init; }
+
+    /// <summary>耐量子のハイブリッド方式でペアリングしたときの <see cref="PairingVersion"/>。</summary>
+    public const int HybridPairingVersion = 2;
 }
 
 /// <summary>Preferences に並べて置く分。長期鍵はここに入れない。</summary>
@@ -18,6 +27,16 @@ internal sealed class StoredPc
     public string Id { get; set; }
     public string Name { get; set; }
     public string Address { get; set; }
+
+    /// <summary>
+    /// ペアリングの方式 (<see cref="PairedPc.PairingVersion"/>)。秘密ではないのでこちらに置く。
+    /// 欄の無い古い保存内容は 0 (ECDH だけ) として読まれる。
+    /// </summary>
+    public int PairingVersion { get; set; }
+
+    /// <summary>旧方式の鍵で、再ペアリングを勧めるべきか。</summary>
+    [JsonIgnore]
+    public bool IsLegacyPairing => PairingVersion < PairedPc.HybridPairingVersion;
 }
 
 /// <summary>
@@ -93,6 +112,7 @@ internal static class PairingStore
                 Name = stored.Name,
                 BleAddress = stored.Address,
                 PairingKey = Convert.FromBase64String(encoded),
+                PairingVersion = stored.PairingVersion,
             };
         }
         catch (Exception ex)
@@ -128,6 +148,7 @@ internal static class PairingStore
             Id = pc.DeviceId.ToString(),
             Name = pc.Name ?? "",
             Address = pc.BleAddress,
+            PairingVersion = pc.PairingVersion,
         });
 
         WriteList(list);

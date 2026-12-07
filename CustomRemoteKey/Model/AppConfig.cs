@@ -52,6 +52,18 @@ namespace CustomRemoteKey.Model
         public string PairingKey { get; set; }
 
         /// <summary>
+        /// PairingKey をどの方式のペアリングで作ったか。
+        /// 0 (欄が無い古い設定) = ECDH だけ (v1)、2 = ECDH + ML-KEM-768 のハイブリッド。
+        ///
+        /// v1 の鍵もセッション確立には使えるが、ペアリング時の通信を録られていれば
+        /// 量子計算機で解かれうる。区別しておいて再ペアリングを勧めるためにある。
+        /// </summary>
+        public int PairingVersion { get; set; }
+
+        /// <summary>耐量子のハイブリッド方式でペアリングしたときの <see cref="PairingVersion"/>。</summary>
+        public const int HybridPairingVersion = 2;
+
+        /// <summary>
         /// 大きいグリッドを許可する (Phase 6b、UI 上は「タブレットモード」)。
         ///
         /// 画面の広さは端末の性質なのでプロファイルごとではなくデバイスごとに持つ。

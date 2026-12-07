@@ -52,6 +52,12 @@
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.9.0" />
 
     <PackageReference Include="QRCoder" Version="1.4.3" />
+
+    <!-- ペアリングの ML-KEM-768 (FIPS 203) に使う。BCL の MLKem は Windows 11 の
+         新しい版でしか使えず (SupportedOSPlatformVersion は Windows 10)、スマホ側の
+         Android でも使えないので、両側で同じ実装に揃える。
+         **スマホ側 (Phone.csproj) と同じ版にすること。** -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
   </ItemGroup>
 
   <ItemGroup>

@@ -4,19 +4,25 @@ namespace Phone.Ble.Security;
 /// ペアリング QR に載る文字列の解析。
 /// PC 側 (CustomRemoteKey/Ble/Security/PairingQr.cs) と必ず揃えること。
 ///
-///   CRK1:&lt;base64(pubX||pubY)&gt;:&lt;BLEアドレスの16進12桁&gt;
+///   CRK2:&lt;base64(SHA-256(PcKeyBundle))&gt;:&lt;BLEアドレスの16進12桁&gt;
+///
+/// v5 (CRK2) から、鍵そのものではなく PC の鍵の束 (ECDH 公開鍵 || ML-KEM の公開鍵) の
+/// ハッシュが載る。鍵の本体は BLE で受け取り、このハッシュと照合してから使う。
 /// </summary>
 internal static class PairingQr
 {
-    public const string Prefix = "CRK1";
+    public const string Prefix = "CRK2";
+
+    /// <summary>v4 までの PC が出す QR。ECDH だけの方式なので受け付けない。</summary>
+    const string LegacyPrefix = "CRK1";
 
     /// <summary>
     /// QR の中身を解析する。想定外の文字列を読んでも落ちないよう、
     /// 例外ではなく false を返す。
     /// </summary>
-    public static bool TryParse(string text, out byte[] publicKey, out string bleAddress, out string error)
+    public static bool TryParse(string text, out byte[] fingerprint, out string bleAddress, out string error)
     {
-        publicKey = null;
+        fingerprint = null;
         bleAddress = null;
         error = null;
 
@@ -27,6 +33,12 @@ internal static class PairingQr
         }
 
         var parts = text.Trim().Split(':');
+        if (parts.Length == 3 && parts[0] == LegacyPrefix)
+        {
+            error = "PC のアプリが古い版です。PC とスマホの両方のアプリを最新にしてください。";
+            return false;
+        }
+
         if (parts.Length != 3 || parts[0] != Prefix)
         {
             error = "このアプリのペアリング QR ではありません。";
@@ -35,25 +47,25 @@ internal static class PairingQr
 
         try
         {
-            publicKey = Convert.FromBase64String(parts[1]);
+            fingerprint = Convert.FromBase64String(parts[1]);
         }
         catch (FormatException)
         {
-            error = "公開鍵を読み取れませんでした。";
+            error = "鍵のハッシュを読み取れませんでした。";
             return false;
         }
 
-        if (publicKey.Length != CrkProtocol.PublicKeySize)
+        if (fingerprint.Length != CrkCrypto.FingerprintSize)
         {
-            error = $"公開鍵の長さが不正です ({publicKey.Length} バイト)。";
-            publicKey = null;
+            error = $"鍵のハッシュの長さが不正です ({fingerprint.Length} バイト)。";
+            fingerprint = null;
             return false;
         }
 
         if (parts[2].Length != 12 || !IsHex(parts[2]))
         {
             error = "BLE アドレスの書式が不正です。";
-            publicKey = null;
+            fingerprint = null;
             return false;
         }
 
