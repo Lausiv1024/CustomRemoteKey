@@ -1,0 +1,99 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CustomRemoteKey.MainWindow"
+        Closing="Window_Closing"
+        Title="CustomRemoteKey Desktop" Height="600" Width="800">
+  <Grid RowDefinitions="50,*,Auto">
+
+    <Border x:Name="SaveErrorBanner" Grid.Row="2" IsVisible="False"
+            Background="#FFF0CC" Padding="12">
+      <StackPanel Spacing="6">
+        <TextBlock Foreground="#633B00" TextWrapping="Wrap"
+                   Text="設定を保存できませんでした。変更はこのアプリ内に残っています。"/>
+        <TextBlock x:Name="SaveErrorDetail" Foreground="#633B00" TextWrapping="Wrap"/>
+        <Button Content="再試行" Click="RetrySave_Click"
+                Background="#FFE0A0" Foreground="#633B00">
+          <Button.Styles>
+            <Style Selector="Button:pointerover /template/ ContentPresenter">
+              <Setter Property="Background" Value="#FFD080"/>
+              <Setter Property="Foreground" Value="#633B00"/>
+            </Style>
+            <Style Selector="Button:pressed /template/ ContentPresenter">
+              <Setter Property="Background" Value="#FFC060"/>
+              <Setter Property="Foreground" Value="#633B00"/>
+            </Style>
+          </Button.Styles>
+        </Button>
+      </StackPanel>
+    </Border>
+
+    <Button Name="SelectDevice" Margin="10" VerticalAlignment="Center" Content="デバイスを選択"/>
+
+    <!-- Phase 10c: プラグインの設定。デバイスや面に紐づかない全体の設定なので、
+         右ペイン (面 / ボタンの設定) ではなくここから開く -->
+    <Button Name="OpenPlugins" Margin="10" VerticalAlignment="Center"
+            HorizontalAlignment="Right" Content="プラグイン..."
+            Click="OpenPlugins_Click"/>
+
+    <Grid Grid.Row="1" ColumnDefinitions="*,*">
+
+      <Grid RowDefinitions="80,Auto,*">
+        <Grid Margin="10" ColumnDefinitions="*,*,*,*,*,*">
+          <Button Content="1" Click="OnProfileButtonClicked" VerticalAlignment="Stretch" HorizontalAlignment="Stretch"
+                  HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="10"/>
+          <Button Content="2" Grid.Column="1" Click="OnProfileButtonClicked" VerticalAlignment="Stretch" HorizontalAlignment="Stretch"
+                  HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="10"/>
+          <Button Content="3" Grid.Column="2" Click="OnProfileButtonClicked" VerticalAlignment="Stretch" HorizontalAlignment="Stretch"
+                  HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="10"/>
+          <Button Content="4" Grid.Column="3" Click="OnProfileButtonClicked" VerticalAlignment="Stretch" HorizontalAlignment="Stretch"
+                  HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="10"/>
+          <Button Content="5" Grid.Column="4" Click="OnProfileButtonClicked" VerticalAlignment="Stretch" HorizontalAlignment="Stretch"
+                  HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="10"/>
+          <Button Content="6" Grid.Column="5" Click="OnProfileButtonClicked" VerticalAlignment="Stretch" HorizontalAlignment="Stretch"
+                  HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="10"/>
+        </Grid>
+
+        <!-- Phase 6f: 面ボタンは既定では編集する面を変えるだけ。
+             これが ON のときだけスマホにも 0x13 を送る -->
+        <CheckBox x:Name="PhoneFollowCheck" Grid.Row="1" Margin="20,0,10,6"
+                  IsCheckedChanged="PhoneFollow_Changed"
+                  Content="スマホも追従"/>
+
+        <Grid x:Name="Buttons" Grid.Row="2" Margin="10"/>
+      </Grid>
+
+      <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="10" Spacing="10">
+
+          <!-- Phase 6b: グリッドサイズはプロファイルごと、上限はデバイスごと -->
+          <TextBlock Text="グリッドサイズ (この面)"/>
+          <Grid ColumnDefinitions="*,Auto,*">
+            <ComboBox x:Name="GridCols" HorizontalAlignment="Stretch"
+                      SelectionChanged="GridSize_SelectionChanged"/>
+            <TextBlock Grid.Column="1" Text=" 列 × " VerticalAlignment="Center"/>
+            <ComboBox Grid.Column="2" x:Name="GridRows" HorizontalAlignment="Stretch"
+                      SelectionChanged="GridSize_SelectionChanged"/>
+          </Grid>
+          <CheckBox x:Name="LargeGridCheck"
+                    IsCheckedChanged="LargeGrid_Changed"
+                    Content="タブレットモード (10×10 まで)"/>
+
+          <!-- Phase 6c: スライダーは本数だけプロファイルごと、定義は各本 -->
+          <TextBlock Text="スライダーの本数 (この面)"/>
+          <ComboBox x:Name="SliderCountBox" HorizontalAlignment="Stretch"
+                    SelectionChanged="SliderCount_SelectionChanged"/>
+          <!-- 行はコードで組む。本数で増減するため -->
+          <StackPanel x:Name="SliderRows" Spacing="6"/>
+          <Separator/>
+
+          <TextBlock x:Name="ProfileName" Text="ボタン名"/>
+          <TextBox x:Name="ProfName" Text="" TextChanged="ProfName_TextChanged" KeyDown="ProfName_KeyDown"/>
+          <TextBlock Text="モード選択"/>
+          <!-- 項目は BehaviourRegistry から動的に組み立てる -->
+          <ComboBox Name="Profiles" HorizontalAlignment="Stretch" SelectionChanged="Profiles_SelectionChanged"/>
+          <StackPanel Spacing="10" x:Name="BehaviourContext"/>
+        </StackPanel>
+      </ScrollViewer>
+    </Grid>
+  </Grid>
+</Window>

@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../CustomRemoteKey/Model/AtomicConfigFile.cs" Link="AtomicConfigFile.cs" />
+    <Compile Include="../../CustomRemoteKey/Model/SaveBeforeExit.cs" Link="SaveBeforeExit.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,50 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CustomRemoteKey.AddDevice"
+        CanResize="False" KeyDown="Window_KeyDown"
+        WindowStartupLocation="CenterOwner"
+        Title="デバイスの追加" Height="640" Width="460">
+  <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="24,16" HorizontalAlignment="Center">
+      <TextBlock Text="デバイスの追加" FontSize="20" Margin="0,4,0,12" HorizontalAlignment="Center"/>
+
+      <TextBlock x:Name="Guide" TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,12"
+                 Text="スマホの「設定 &gt; PCの追加」からこの QR を読み取ってください。"/>
+
+      <!-- QR を見せている段階 -->
+      <StackPanel x:Name="QrPanel">
+        <Border Background="White" Padding="12" HorizontalAlignment="Center" CornerRadius="4">
+          <!-- 拡大は補間しない。QR のマス目がぼやけると読み取れなくなる -->
+          <Image x:Name="QRImg" Width="260" Height="260" RenderOptions.BitmapInterpolationMode="None"/>
+        </Border>
+        <TextBlock x:Name="AddressText" HorizontalAlignment="Center" Margin="0,12,0,0"
+                   Opacity="0.7" FontFamily="Consolas"/>
+      </StackPanel>
+
+      <!-- 確認コードを突き合わせる段階 -->
+      <StackPanel x:Name="ConfirmPanel" IsVisible="False">
+        <TextBlock Text="確認コード" HorizontalAlignment="Center" Margin="0,8,0,0" Opacity="0.7"/>
+        <TextBlock x:Name="ConfirmCode" FontSize="44" FontFamily="Consolas"
+                   HorizontalAlignment="Center" Margin="0,4,0,16"/>
+
+        <TextBlock Text="デバイス名" Margin="0,4,0,4"/>
+        <TextBox x:Name="DeviceNameBox" MaxLength="48"/>
+
+        <!-- ペアリング済みのデバイスがあるときだけ出す。旧方式の鍵からの移行で、
+             ボタンの設定を引き継いだまま鍵だけを差し替えるため -->
+        <StackPanel x:Name="TargetPanel" IsVisible="False">
+          <TextBlock Text="登録先" Margin="0,12,0,4"/>
+          <ComboBox x:Name="TargetBox" HorizontalAlignment="Stretch"
+                    SelectionChanged="TargetBox_SelectionChanged"/>
+          <TextBlock x:Name="TargetNote" TextWrapping="Wrap" FontSize="12" Opacity="0.7" Margin="0,4,0,0"/>
+        </StackPanel>
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,20,0,0" Spacing="8">
+          <Button x:Name="RegisterButton" Content="一致する（登録）" Width="160"
+                  Classes="accent" Click="Register_Click"/>
+          <Button Content="やり直す" Width="120" Click="Retry_Click"/>
+        </StackPanel>
+      </StackPanel>
+    </StackPanel>
+  </ScrollViewer>
+</Window>

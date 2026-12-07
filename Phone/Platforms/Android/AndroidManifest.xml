@@ -1,8 +1,20 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 	<application android:allowBackup="false" android:icon="@mipmap/appicon" android:supportsRtl="true" android:label="CustomRemoteKey"></application>
 	<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 	<uses-permission android:name="android.permission.INTERNET" />
+
+	<!-- BLE: Android 12 (API 31) 以降。neverForLocation を付けることで位置情報権限を不要にする -->
+	<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+	<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+	<!-- BLE: Android 11 (API 30) 以下。minSdk が 26 なので必要 -->
+	<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+	<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+	<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+	<uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+
 	<queries>
 		<intent>
 			<action android:name="android.intent.action.VIEW" />
@@ -13,5 +25,4 @@
 			<data android:scheme="https" />
 		</intent>
 	</queries>
-	<uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33" />
 </manifest>

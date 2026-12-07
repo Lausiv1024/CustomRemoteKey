@@ -1,0 +1,1 @@
+{"Version":1,"Devices":[{"Name":"legacy","Profiles":[{"Cols":9,"Rows":2,"Buttons":[{"Label":"first","Behaviour":{"$type":"hotkey","Key":65}},null,{},{},{},{},{},{},{"Label":"outside"},{"Label":"next row"}]}]}]}
