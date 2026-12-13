@@ -895,6 +895,32 @@ mp3 を選んでも無反応のまま。手元にある音は大半が mp3 な�
 - 失敗しても**握り潰さずログに出す。** 綴りを間違えたときに黙って
   何も起きないと原因が分からない。
 
+#### スタートメニューのアプリ一覧から選ぶ (追加)
+
+MS Store などの**パッケージアプリは exe を直接指定しても起動できない**
+(`WindowsApps` の下は直接実行できない)。そこで設定 UI に
+**「アプリ一覧から選ぶ...」**を足し、スタートメニューの「すべてのアプリ」と
+同じ一覧から選べるようにした。
+
+- 一覧は **`shell:AppsFolder`** を `Shell.Application` の COM で列挙して取る
+  (`Native/StartApps.cs`)。スタートメニューの .lnk を漁るとパッケージアプリが漏れ、
+  WinRT の `PackageManager` だと普通のアプリが漏れる。ここなら両方が並ぶ。
+- 選ぶと「開くもの」に **`shell:AppsFolder\<AppUserModelID>`** が入る。
+  普通のアプリはパスや `{既知フォルダの GUID}\foo.exe` の形だが、同じく前に
+  `shell:AppsFolder\` を付ければ開ける。**`UseShellExecute = true` の既存経路で
+  そのまま開けるので、`LaunchBehaviour` も設定ファイルの形も変えていない。**
+  `crk.Launch` からも同じ文字列で開ける。
+- 400 件ほどあり読むのに 1〜2 秒かかるので、**専用の STA スレッドで読む**
+  (Shell の COM は STA 前提なのでスレッドプールには投げない)。
+- 一覧は名前 / AppUserModelID で絞り込める。上下キーで候補を動かし Enter で決まる。
+- **引数はアプリ一覧から選んだものには渡らないことがある。** 設定 UI にもそう書いた。
+
+| | 確かめたこと | 結果 |
+|---|---|---|
+| 1 | `shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App` を既存と同じ `ProcessStartInfo` で | 電卓が起動 (`Process.Start` は null を返すが例外は出ない) |
+| 2 | `shell:AppsFolder\{1AC14E77-...}\charmap.exe` (GUID 形式の普通のアプリ) | 文字コード表が起動 |
+| 3 | `StartApps.LoadAsync()` | 405 件 (PowerShell で数えた件数と同じ)。初回 約 2 秒 |
+
 ### 定型文の入力 (新規)
 
 決めておいた文字列をキー入力として流す。`SendInput` に
