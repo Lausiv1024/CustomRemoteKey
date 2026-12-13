@@ -60,11 +60,19 @@ namespace Phone
         /// </summary>
         private const double SliderBarHeight = 60.0;
 
-        /// <summary>画面に出しているスライダー 1 本ぶん。</summary>
+        /// <summary>
+        /// 画面に出しているスライダー 1 本ぶん。
+        ///
+        /// **スライダーは相対操作だけ。** 触れた点をゼロとして、動かした分を
+        /// 差分で送る。以前の絶対値モード (触れた位置がそのまま値) は、
+        /// 音量で誤タッチすると最大音量に飛んで危険なので廃止した。
+        ///
+        /// 音量スライダーには PC から今の音量 (0x15) が届くので、
+        /// バーの背景に塗りと % で表示する (表示だけで、操作の基準にはしない)。
+        /// </summary>
         sealed class SliderView
         {
             public int Id;
-            public bool IsRelative;
             public Label Caption;
             public Grid Control;
             public BoxView Fill;
@@ -74,12 +82,6 @@ namespace Phone
             public Label RelativeValue;
             public GraphicsView Input;
 
-            /// <summary>絶対値で最後に送った値。変わっていなければ送らない。</summary>
-            public int LastSent = -1;
-            public int CurrentValue;
-
-            /// <summary>PC からの 0x15 を反映している間は true。送り返さないため。</summary>
-            public bool Applying;
             public bool IsDragging;
             public double StartX;
             public double LastX;
@@ -90,8 +92,14 @@ namespace Phone
 
         readonly List<SliderView> _sliders = new();
 
-        /// <summary>PC から届いたスライダー定義。プロファイル別に持つ。</summary>
-        readonly Dictionary<(int Profile, int SliderId), (bool Relative, string Label)> _sliderDefs = new();
+        /// <summary>PC から届いたスライダーのラベル。プロファイル別に持つ。</summary>
+        readonly Dictionary<(int Profile, int SliderId), string> _sliderDefs = new();
+
+        /// <summary>
+        /// PC から届いた現在値 (0x15, 0〜255)。今は音量スライダーにだけ届く。
+        /// 届いていないスライダー (スクロールなど) は背景に何も出さない。
+        /// </summary>
+        readonly Dictionary<(int Profile, int SliderId), byte> _sliderValues = new();
 
         /// <summary>今つまんでいるスライダーの本数。0 になったら送信タイマーを止める。</summary>
         int _slidersBeingDragged;
@@ -266,9 +274,9 @@ namespace Phone
                     var view = new SliderView { Id = i };
 
                     view.Caption = new Label { FontSize = 12, Opacity = 0.8, VerticalOptions = LayoutOptions.Center };
-                    view.Fill = new BoxView { HorizontalOptions = LayoutOptions.Start, WidthRequest = 0 };
+                    view.Fill = new BoxView { HorizontalOptions = LayoutOptions.Start, WidthRequest = 0, Opacity = 0.5, IsVisible = false };
                     view.Fill.SetAppThemeColor(BoxView.ColorProperty, Colors.DodgerBlue, Colors.LightBlue);
-                    view.ValueLabel = new Label { FontSize = 12, HorizontalOptions = LayoutOptions.End, VerticalOptions = LayoutOptions.Center, Margin = new Thickness(0, 0, 10, 0) };
+                    view.ValueLabel = new Label { FontSize = 12, IsVisible = false, HorizontalOptions = LayoutOptions.End, VerticalOptions = LayoutOptions.Center, Margin = new Thickness(0, 0, 10, 0) };
                     view.RelativeBand = new BoxView { Opacity = 0.35, IsVisible = false, HorizontalOptions = LayoutOptions.Start };
                     view.RelativeBand.SetAppThemeColor(BoxView.ColorProperty, Colors.DodgerBlue, Colors.LightBlue);
                     view.RelativeLine = new BoxView { WidthRequest = 2, IsVisible = false, HorizontalOptions = LayoutOptions.Start };
@@ -277,7 +285,7 @@ namespace Phone
                     view.Control = new Grid { HeightRequest = SliderBarHeight };
                     view.Control.IsClippedToBounds = true;
                     view.Control.SetAppThemeColor(Grid.BackgroundColorProperty, Colors.LightGray, Colors.DarkGray);
-                    view.Control.SizeChanged += (s, e) => { if (!view.IsRelative) SetAbsoluteVisual(view, view.CurrentValue); };
+                    view.Control.SizeChanged += (s, e) => ApplySliderValue(view);
                     view.Control.Children.Add(view.Fill);
                     view.Control.Children.Add(view.RelativeBand);
                     view.Control.Children.Add(view.RelativeLine);
@@ -304,49 +312,14 @@ namespace Phone
             ApplySliderDefs();
         }
 
-        /// <summary>定義 (ラベルと種類) を今のプロファイルのものに貼り直す。</summary>
+        /// <summary>ラベルと現在値を今のプロファイルのものに貼り直す。</summary>
         void ApplySliderDefs()
         {
             foreach (var view in _sliders)
             {
-                bool relative = false;
-                string label = null;
-                if (_sliderDefs.TryGetValue((ProfileMode, view.Id), out var def))
-                {
-                    relative = def.Relative;
-                    label = def.Label;
-                }
-
-                view.IsRelative = relative;
-                view.Caption.Text = string.IsNullOrEmpty(label)
-                    ? $"スライダー {view.Id + 1}{(relative ? " (相対)" : "")}"
-                    : label;
-
-                view.Applying = true;
-                try
-                {
-                    if (relative)
-                    {
-                        // v4相対バーはタッチ開始点をゼロとする。
-                        view.CurrentNotches = view.SentNotches = 0;
-                        view.Fill.IsVisible = false;
-                        view.ValueLabel.IsVisible = false;
-                        view.RelativeBand.IsVisible = view.RelativeLine.IsVisible = view.RelativeValue.IsVisible = false;
-                    }
-                    else
-                    {
-                        view.Fill.IsVisible = true;
-                        view.ValueLabel.IsVisible = true;
-                        view.CurrentValue = 0;
-                        view.ValueLabel.Text = "0%";
-                        view.Fill.WidthRequest = 0;
-                    }
-                    view.LastSent = -1;
-                }
-                finally
-                {
-                    view.Applying = false;
-                }
+                _sliderDefs.TryGetValue((ProfileMode, view.Id), out var label);
+                view.Caption.Text = string.IsNullOrEmpty(label) ? $"スライダー {view.Id + 1}" : label;
+                ApplySliderValue(view);
             }
         }
 
@@ -363,24 +336,15 @@ namespace Phone
                 if (!_sliderTimer.IsRunning) _sliderTimer.Start();
             }
             view.LastX = point.X;
-            if (view.IsRelative)
-            {
-                view.CurrentNotches = SliderGestureMath.RelativeNotches(view.StartX, point.X);
-                UpdateRelativeOverlay(view, point.X - view.StartX);
-            }
-            else
-            {
-                SetAbsoluteVisual(view, SliderGestureMath.AbsoluteValue(point.X, view.Control.Width));
-                if (!_sliderTimer.IsRunning) _sliderTimer.Start();
-            }
+            view.CurrentNotches = SliderGestureMath.RelativeNotches(view.StartX, point.X);
+            UpdateRelativeOverlay(view, point.X - view.StartX);
         }
 
         void OnSliderTouchEnd(SliderView view, Point point)
         {
             if (!view.IsDragging) return;
             OnSliderTouch(view, point);
-            if (view.IsRelative) FinishRelative(view);
-            else FinishAbsolute(view, view.CurrentValue);
+            FinishRelative(view);
         }
 
         /// <summary>33ms ごとに、変化があったスライダーだけ送る。</summary>
@@ -390,24 +354,12 @@ namespace Phone
 
             foreach (var view in _sliders)
             {
-                if (view.IsRelative)
-                {
-                    // 開始点からの移動量との差分だけを送る。停止中は送信しない。
-                    int pending = view.CurrentNotches - view.SentNotches;
-                    if (pending == 0) continue;
-                    int chunk = Math.Clamp(pending, -127, 127);
-                    view.SentNotches += chunk;
-                    _ = _ble.SendSliderDeltaAsync(view.GestureProfile, view.Id, (sbyte)chunk);
-                }
-                else
-                {
-                    // 値が変わっていなければ送らない。
-                    int value = view.CurrentValue;
-                    if (value == view.LastSent) continue;
-                    view.LastSent = value;
-                    _ = _ble.SendSliderAbsoluteAsync(view.GestureProfile, view.Id,
-                        (byte)Math.Clamp(value, 0, 255));
-                }
+                // 開始点からの移動量との差分だけを送る。停止中は送信しない。
+                int pending = view.CurrentNotches - view.SentNotches;
+                if (pending == 0) continue;
+                int chunk = Math.Clamp(pending, -127, 127);
+                view.SentNotches += chunk;
+                _ = _ble.SendSliderDeltaAsync(view.GestureProfile, view.Id, (sbyte)chunk);
             }
 
             // つまんでいないのに動きも無いなら止める
@@ -445,27 +397,31 @@ namespace Phone
             await _ble.SendSliderDeltaAsync(profile, sliderId, 0);
         }
 
-        void SetAbsoluteVisual(SliderView view, int value)
+        /// <summary>
+        /// PC から届いた現在値 (今は音量) をバーの背景に塗る。届いていなければ消す。
+        /// **つまんでいる間も更新する。** 相対操作なので指の位置とは競り合わず、
+        /// むしろ動かした結果がその場で見えるほうが分かりやすい。
+        /// </summary>
+        void ApplySliderValue(SliderView view)
         {
-            view.ValueLabel.Text = $"{value * 100 / 255}%";
-            view.Fill.WidthRequest = Math.Max(0, view.Control.Width * value / 255.0);
-            view.CurrentValue = value;
-        }
-
-        void FinishAbsolute(SliderView view, int value)
-        {
-            SetAbsoluteVisual(view, value);
-            _ = _ble.SendSliderAbsoluteAsync(view.GestureProfile, view.Id, (byte)value);
-            view.IsDragging = false;
-            if (_slidersBeingDragged > 0) _slidersBeingDragged--;
-            if (_slidersBeingDragged == 0) StopSliderSending();
+            if (_sliderValues.TryGetValue((ProfileMode, view.Id), out byte value))
+            {
+                view.Fill.IsVisible = view.ValueLabel.IsVisible = true;
+                view.Fill.WidthRequest = Math.Max(0, view.Control.Width * value / 255.0);
+                view.ValueLabel.Text = $"{(int)Math.Round(value * 100 / 255.0)}%";
+            }
+            else
+            {
+                view.Fill.IsVisible = view.ValueLabel.IsVisible = false;
+                view.Fill.WidthRequest = 0;
+            }
         }
 
         void StopSliderSending()
         {
             foreach (var view in _sliders)
             {
-                if (view.IsDragging && view.IsRelative)
+                if (view.IsDragging)
                 {
                     int pending = view.CurrentNotches - view.SentNotches;
                     var chunks = SliderGestureMath.SplitDelta(pending).ToArray();
@@ -530,6 +486,15 @@ namespace Phone
 
                     foreach (var key in _sliderDefs.Keys.Where(k => k.Profile == begin).ToList())
                         _sliderDefs.Remove(key);
+                    // 現在値も捨てる。音量からスクロールに割り当て直したとき、
+                    // 古い音量が残って表示され続けないように。
+                    // _sliderValues は UI スレッドだけで触る (0x15 の反映と同じキューに
+                    // 積むので、届いた順は崩れない)。
+                    MainThread.BeginInvokeOnMainThread(() =>
+                    {
+                        foreach (var key in _sliderValues.Keys.Where(k => k.Profile == begin).ToList())
+                            _sliderValues.Remove(key);
+                    });
 
                     if (data.Length < 5) break;
 
@@ -571,17 +536,19 @@ namespace Phone
 
                 case CrkProtocol.OpSliderDef:
                     // [0]=opcode [1]=profile [2]=sliderId [3]=mode [4..]=UTF-8 のラベル
+                    // mode は読まない。スライダーは常に相対 (絶対値モードは廃止)。
+                    // 古い PC が 0=絶対 を送ってきても相対として動かす。古い PC は
+                    // 種類の食い違いとして捨てるので、少なくとも値が飛ぶことは無い。
                     if (data.Length < CrkProtocol.SliderDefHeaderBytes) return;
                     int defProfile = data[1];
                     int defSlider = data[2];
-                    bool defRelative = data[3] == CrkProtocol.SliderModeRelative;
                     string defLabel = data.Length > CrkProtocol.SliderDefHeaderBytes
                         ? System.Text.Encoding.UTF8.GetString(
                             data, CrkProtocol.SliderDefHeaderBytes,
                             data.Length - CrkProtocol.SliderDefHeaderBytes)
                         : string.Empty;
 
-                    _sliderDefs[(defProfile, defSlider)] = (defRelative, defLabel);
+                    _sliderDefs[(defProfile, defSlider)] = defLabel;
                     MainThread.BeginInvokeOnMainThread(() =>
                     {
                         if (defProfile == ProfileMode) ApplySliderDefs();
@@ -590,15 +557,17 @@ namespace Phone
 
                 case CrkProtocol.OpSliderValue:
                     // [0]=opcode [1]=profile [2]=sliderId [3]=value
-                    // 他のアプリで音量が変わったときにツマミを合わせるためのもの。
+                    // 音量スライダーの今の音量。バーの背景に表示するだけに使う。
                     if (data.Length < 4) return;
                     int valProfile = data[1];
                     int valSlider = data[2];
-                    byte value = data[3];
+                    byte valValue = data[3];
                     MainThread.BeginInvokeOnMainThread(() =>
                     {
+                        _sliderValues[(valProfile, valSlider)] = valValue;
                         if (valProfile != ProfileMode) return;
-                        ApplySliderValue(valSlider, value);
+                        var view = _sliders.Find(v => v.Id == valSlider);
+                        if (view is not null) ApplySliderValue(view);
                     });
                     break;
 
@@ -619,28 +588,6 @@ namespace Phone
                         SwitchProfile(wantProfile);
                     });
                     break;
-            }
-        }
-
-        /// <summary>
-        /// PC から届いた現在値をツマミに反映する。
-        /// **つまんでいる間は無視する。** 触っている指の下でツマミが飛ぶと操作できない。
-        /// </summary>
-        void ApplySliderValue(int sliderId, byte value)
-        {
-            var view = _sliders.Find(v => v.Id == sliderId);
-            if (view is null || view.IsRelative) return;
-            if (view.IsDragging) return;
-
-            view.Applying = true;
-            try
-            {
-            SetAbsoluteVisual(view, value);
-            view.LastSent = value;
-            }
-            finally
-            {
-                view.Applying = false;
             }
         }
 
@@ -755,7 +702,7 @@ namespace Phone
                         // **PC アプリが動いている限りメモリに残る**。こちらが
                         // 落ちて 1 面に戻ってから繋ぎ直しても、PC は前の面を
                         // 覚えたままで、スライダーの現在値 (0x15) が違う面の
-                        // ツマミ宛に飛ぶ。こちらが捨てるので音量が合わなくなる。
+                        // スライダー宛に飛ぶ。こちらが捨てるので音量の表示が合わなくなる。
                         // 接続した時点ではスマホが正で、PC がこちらに合わせる。
                         await _ble.SendProfileChangeAsync(ProfileMode);
                     }

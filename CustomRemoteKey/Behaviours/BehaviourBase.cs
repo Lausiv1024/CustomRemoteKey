@@ -46,7 +46,8 @@ namespace CustomRemoteKey.Behaviours
 
     /// <summary>
     /// スライダーに割り当てる動作。
-    /// 絶対値スライダーは <see cref="OnAbsolute"/>、相対値スライダーは <see cref="OnDelta"/> が呼ばれる。
+    /// スライダーは相対操作だけ (動かした分の差分が <see cref="OnDelta"/> に届く)。
+    /// 絶対値モードは誤操作で値が一気に飛ぶため廃止した。
     ///
     /// ButtonBehaviour と同じく、多態シリアライズの属性は
     /// **プロパティの宣言型であるこのクラスに付ける** (BehaviourBase では効かない)。
@@ -56,8 +57,6 @@ namespace CustomRemoteKey.Behaviours
     [JsonDerivedType(typeof(ScrollSliderBehaviour), ScrollSliderBehaviour.KindName)]
     public abstract class SliderBehaviour : BehaviourBase
     {
-        public abstract void OnAbsolute(byte value);
-
         public abstract void OnDelta(sbyte delta);
     }
 }

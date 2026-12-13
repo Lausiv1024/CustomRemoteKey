@@ -42,18 +42,30 @@ static class RuntimeRegression
             check(!input.ChangeProfile(d.Id, 99) && d.ActiveProfile == 2, "invalid profile applied");
         });
 
-        test("slider routing: mode mismatch ignored, absolute change observed", () =>
+        test("slider routing: deltas delivered, legacy absolute ignored", () =>
         {
             var d = DeviceConfig.CreateDefault("device");
             var action = new RecordingSlider();
             d.Profiles[0].SliderCount = 1;
             d.Profiles[0].Sliders[0].Behaviour = action;
             var input = new RemoteInputController(id => id == d.Id ? d : null);
-            int observed = 0;
-            input.AbsoluteSliderChanged += (id, value) => { check(id == d.Id && value == 42, "wrong observation"); observed++; };
+            int adjusted = 0;
+            input.VolumeAdjusted += _ => adjusted++;
             input.HandleSlider(SliderEventArgs.Delta(d.Id, 0, 0, 1));
-            input.HandleSlider(SliderEventArgs.Absolute(d.Id, 0, 0, 42));
-            check(action.Absolute == 42 && action.Deltas == 0 && observed == 1, "slider routing");
+            input.HandleSlider(SliderEventArgs.Absolute(d.Id, 0, 0, 255));
+            check(action.Deltas == 1 && action.LastDelta == 1, "delta not delivered");
+            check(adjusted == 0, "non-volume slider reported volume change");
+        });
+
+        test("slider routing: legacy absolute never reaches volume", () =>
+        {
+            var d = VolumeDevice();
+            var input = new RemoteInputController(id => id == d.Id ? d : null);
+            int adjusted = 0;
+            input.VolumeAdjusted += id => { check(id == d.Id, "wrong device"); adjusted++; };
+            // 0x03 (絶対値) は廃止。音量に届くと最大音量へ飛ぶので、通知も出さない。
+            input.HandleSlider(SliderEventArgs.Absolute(d.Id, 0, 0, 255));
+            check(adjusted == 0, "absolute input reached volume");
         });
 
         test("layout sync: selected profile, visible labels, end before volume", () =>
@@ -68,6 +80,7 @@ static class RuntimeRegression
             check(sync.SendLayoutAsync(d.Id, 0).IsCompletedSuccessfully, "layout send failed");
             check(transport.Frames.All(f => f.Target == d.Id), "wrong recipient");
             check(transport.Frames.Select(f => f.Data[0]).SequenceEqual(new byte[] { 0x10, 0x11, 0x16, 0x12, 0x15 }), "layout frame order");
+            check(transport.Frames.First(f => f.Data[0] == 0x16).Data[3] == CrkProtocol.SliderModeRelative, "slider not relative");
             check(transport.Frames.Last().Data[3] == 128, "initial volume");
             check(sync.BuildLayoutFrames(Guid.NewGuid()).Count == 0, "unknown target received layout");
         });
@@ -86,7 +99,7 @@ static class RuntimeRegression
             check(transport.Frames[1].Data.SequenceEqual(new byte[] { 0x11, 0, 0 }), "empty label not sent");
         });
 
-        test("volume sync: ignore jitter and own input, resend on reconnect", () =>
+        test("volume sync: ignore jitter, resend on reconnect", () =>
         {
             var d = VolumeDevice();
             var transport = new RecordingTransport(d.Id);
@@ -96,28 +109,29 @@ static class RuntimeRegression
             check(transport.Frames.Count == 1, "unchanged volume repeated");
             level = 129f / 255f; sync.PollVolume();
             check(transport.Frames.Count == 1, "one-step jitter repeated");
-            level = 180f / 255f; sync.ObserveAbsoluteSlider(d.Id, 180); sync.PollVolume();
-            check(transport.Frames.Count == 1, "own movement echoed");
+            // 音量が動いたら (スマホからの操作でも) 表示用に送る。
+            level = 180f / 255f; sync.PollVolume();
+            check(transport.Frames.Count == 2 && transport.Frames.Last().Data[3] == 180, "changed volume not sent");
             transport.Connected.Clear(); sync.PollVolume();
             transport.Connected.Add(d.Id); sync.PollVolume();
-            check(transport.Frames.Count == 2 && transport.Frames.Last().Data[3] == 180, "reconnect volume missing");
+            check(transport.Frames.Count == 3 && transport.Frames.Last().Data[3] == 180, "reconnect volume missing");
             check(sync.SendProfileAsync(d.Id, 0).IsCompletedSuccessfully, "profile send failed");
             sync.PollVolume();
-            check(transport.Frames.Count == 4 && transport.Frames.Last().Data[0] == 0x15,
+            check(transport.Frames.Count == 5 && transport.Frames.Last().Data[0] == 0x15,
                 "same volume not resent after profile rebuild");
         });
 
-        test("volume sync: per-device active profile and relative slider exclusion", () =>
+        test("volume sync: per-device active profile, non-volume slider excluded", () =>
         {
             var a = VolumeDevice(); var b = VolumeDevice();
             a.Profiles[1] = a.Profiles[0];
             a.ActiveProfile = 1;
-            b.Profiles[0].Sliders[0].Mode = SliderMode.Relative;
+            b.Profiles[0].Sliders[0].Behaviour = new ScrollSliderBehaviour();
             var transport = new RecordingTransport(a.Id); transport.Connected.Add(b.Id);
             var sync = new PhoneStateSynchronizer(transport, id => id == a.Id ? a : b, () => 0.25f);
             sync.PollVolume();
             check(transport.Frames.Count == 1 && transport.Frames[0].Target == a.Id
-                && transport.Frames[0].Data[1] == 1, "relative or wrong recipient/profile");
+                && transport.Frames[0].Data[1] == 1, "non-volume or wrong recipient/profile");
         });
     }
 
@@ -147,8 +161,7 @@ static class RuntimeRegression
     sealed class RecordingSlider : SliderBehaviour
     {
         public override string Kind => "recording";
-        public int Absolute = -1, Deltas;
-        public override void OnAbsolute(byte value) => Absolute = value;
-        public override void OnDelta(sbyte delta) => Deltas++;
+        public int Deltas, LastDelta;
+        public override void OnDelta(sbyte delta) { Deltas++; LastDelta = delta; }
     }
 }

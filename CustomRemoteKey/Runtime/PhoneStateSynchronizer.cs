@@ -27,8 +27,6 @@ internal sealed class PhoneStateSynchronizer
         this.readVolume = readVolume;
     }
 
-    internal void ObserveAbsoluteSlider(Guid deviceId, byte value) => lastVolumeSent[deviceId] = value;
-
     internal Task SendLayoutAsync(Guid deviceId, int onlyProfile = -1) =>
         SendLayoutAsync(BuildLayoutFrames(deviceId, onlyProfile), deviceId);
 
@@ -57,7 +55,7 @@ internal sealed class PhoneStateSynchronizer
         if (device == null || profile < 0 || profile >= device.Profiles.Count) return Task.CompletedTask;
         var definition = device.Profiles[profile].SliderAt(sliderId);
         if (definition == null) return Task.CompletedTask;
-        var frame = CrkProtocol.SliderDef(profile, sliderId, (byte)definition.Mode,
+        var frame = CrkProtocol.SliderDef(profile, sliderId, CrkProtocol.SliderModeRelative,
             definition.Label ?? "", LabelBudget(deviceId), out bool truncated);
         Console.WriteLine("スライダー定義を送信 {0}/{1}: {2}{3}", profile, sliderId,
             definition.Label, truncated ? " (切り詰め)" : "");
@@ -101,7 +99,7 @@ internal sealed class PhoneStateSynchronizer
             {
                 var def = profile.Sliders[id];
                 bool sliderTruncated;
-                frames.Add(CrkProtocol.SliderDef(p, id, (byte)def.Mode, def.Label ?? "",
+                frames.Add(CrkProtocol.SliderDef(p, id, CrkProtocol.SliderModeRelative, def.Label ?? "",
                                                  budget, out sliderTruncated));
                 if (sliderTruncated)
                     Console.WriteLine("スライダーのラベルを切り詰めました: {0}/{1} \"{2}\"",
@@ -115,7 +113,7 @@ internal sealed class PhoneStateSynchronizer
             // **ポーリングの初回に任せてはいけない。** 認証の直後に tick が
             // 来ると、スマホがまだスライダーを組んでいない時点で 0x15 が着き、
             // 捨てられる。その後は「変化していない」ので二度と送られず、
-            // ツマミが実際の音量とずれたまま残る (実機で確認)。
+            // 表示が実際の音量とずれたまま残る (実機で確認)。
             //
             // ここに混ぜれば LayoutEnd の後ろに並ぶので、スマホが
             // スライダーを組み終わってから届くことが順番として保証される。
@@ -133,7 +131,6 @@ internal sealed class PhoneStateSynchronizer
         {
             var def = profile.SliderAt(sliderId);
             if (def?.Behaviour is not VolumeSliderBehaviour) continue;
-            if (def.Mode != SliderMode.Absolute) continue;
 
             if (value == null)
             {
@@ -192,8 +189,8 @@ internal sealed class PhoneStateSynchronizer
         foreach (var id in connected)
         {
             // **1 ステップ以下の差では送らない。** 0.0〜1.0 を 255 段に
-            // 丸めている以上、往復するだけで 1 ずれることがあり、
-            // 送り返すとツマミが小刻みに震える。
+            // 丸めている以上、読むたびに 1 ずれることがあり、
+            // 送るたびに表示が小刻みに震える。
             int previous;
             if (lastVolumeSent.TryGetValue(id, out previous) && Math.Abs(value - previous) <= 1)
                 continue;
@@ -210,10 +207,9 @@ internal sealed class PhoneStateSynchronizer
             {
                 var def = profile.SliderAt(sliderId);
 
-                // 現在値を返すのは絶対値スライダーだけ。相対値のツマミは
-                // 常に中央へ戻るので、値を送る先が無い。
+                // 現在値を返すのは音量スライダーだけ。スマホは相対バーの
+                // 背景に今の音量として表示する。
                 if (def?.Behaviour is not VolumeSliderBehaviour) continue;
-                if (def.Mode != SliderMode.Absolute) continue;
 
                 _ = transport.NotifyStateAsync(
                     CrkProtocol.SliderValue(profileIndex, sliderId, value), id);

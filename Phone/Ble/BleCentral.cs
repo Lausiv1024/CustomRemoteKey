@@ -1257,26 +1257,9 @@ internal sealed class BleCentral
     }
 
     /// <summary>
-    /// スライダーの絶対値を送る (Phase 6c)。
-    /// 取りこぼしても次の値で自己修復するので、ボタンのような二重送信はしない。
-    /// </summary>
-    public async Task SendSliderAbsoluteAsync(int profile, int sliderId, byte value)
-    {
-        if (!IsConnected) return;
-        try
-        {
-            await WriteControlAsync(CrkProtocol.SliderAbsolute(profile, sliderId, value));
-        }
-        catch (Exception ex)
-        {
-            Report($"スライダーの送信に失敗: {ex.Message}");
-        }
-    }
-
-    /// <summary>
     /// スライダーの相対値を送る (Phase 6c)。
     ///
-    /// **落ちた分はそのままズレとして残る** (絶対値と違って自己修復しない)。
+    /// **落ちた分はそのままズレとして残る** (自己修復しない)。
     /// それでも二重送信はしない。重複すると 2 倍動いてしまい、
     /// 取りこぼしより厄介なため。
     /// </summary>

@@ -31,7 +31,7 @@ namespace CustomRemoteKey.Behaviours
     /// スライダーに割り当てられる動作 1 種類ぶん (Phase 6e)。
     ///
     /// ボタン側と分けてあるのは、**呼ばれ方が違う**ため
-    /// (OnPressed/OnReleased と OnAbsolute/OnDelta)。
+    /// (OnPressed/OnReleased と OnDelta)。
     /// 今のところ設定する項目が無いので、ボタン側と違って View は持たない。
     /// パラメータを持つ動作を足すときに <c>CreateView</c> を生やす。
     /// </summary>
@@ -41,19 +41,12 @@ namespace CustomRemoteKey.Behaviours
         public string DisplayName { get; }
         public Func<SliderBehaviour> Create { get; }
 
-        /// <summary>
-        /// この動作が本来向いているスライダーの種類。
-        /// 設定 UI で食い違いを知らせるために持つ (禁止はしない)。
-        /// </summary>
-        public Model.SliderMode PreferredMode { get; }
-
         public SliderBehaviourEntry(string kind, string displayName,
-            Func<SliderBehaviour> create, Model.SliderMode preferredMode)
+            Func<SliderBehaviour> create)
         {
             Kind = kind;
             DisplayName = displayName;
             Create = create;
-            PreferredMode = preferredMode;
         }
     }
 
@@ -91,13 +84,11 @@ namespace CustomRemoteKey.Behaviours
         {
             new SliderBehaviourEntry(
                 VolumeSliderBehaviour.KindName, "音量",
-                () => new VolumeSliderBehaviour(),
-                Model.SliderMode.Absolute),
+                () => new VolumeSliderBehaviour()),
 
             new SliderBehaviourEntry(
                 ScrollSliderBehaviour.KindName, "スクロール",
-                () => new ScrollSliderBehaviour(),
-                Model.SliderMode.Relative),
+                () => new ScrollSliderBehaviour()),
         };
 
         /// <summary>ボタンに割り当てられる Behaviour の一覧。UI の並び順もこれに従う。</summary>
