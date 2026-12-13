@@ -18,16 +18,5 @@ namespace CustomRemoteKey.Behaviours
             // 右へ動かす正方向を既存の正のホイール方向（上スクロール）へ渡す。
             WinAPI.MouseWheel(delta);
         }
-
-        /// <summary>
-        /// 絶対値スライダーに割り当てられたとき。
-        ///
-        /// **何もしない。** ツマミの絶対位置とスクロール量には対応が無く、
-        /// 「位置 128 = どこまでスクロール」を決めようが無い。
-        /// 設定 UI で選べてしまうのは避けられないので、ここで黙って落とす。
-        /// </summary>
-        public override void OnAbsolute(byte value)
-        {
-        }
     }
 }

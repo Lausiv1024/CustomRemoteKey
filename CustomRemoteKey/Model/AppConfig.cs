@@ -252,19 +252,17 @@ namespace CustomRemoteKey.Model
         public bool IsEmpty => string.IsNullOrEmpty(Label) && Behaviour == null;
     }
 
-    public enum SliderMode
-    {
-        /// <summary>ツマミの位置がそのまま値。音量バーのような使い方。</summary>
-        Absolute = 0,
-
-        /// <summary>動かした分を差分として送る。離すと中央に戻る。</summary>
-        Relative = 1,
-    }
-
+    /// <summary>
+    /// スライダー 1 本ぶんの定義。
+    ///
+    /// スライダーは**相対操作だけ** (動かした分を差分として送る)。
+    /// 以前あった絶対値モード (ツマミの位置がそのまま値) は、触れた瞬間に
+    /// 値が飛ぶので音量で誤爆すると危険なため廃止した。古い config.json に
+    /// 残っている <c>Mode</c> は読み込み時に無視される。
+    /// </summary>
     public sealed class SliderConfig
     {
         public string Label { get; set; } = "";
-        public SliderMode Mode { get; set; } = SliderMode.Absolute;
         public SliderBehaviour Behaviour { get; set; }
     }
 

@@ -160,7 +160,10 @@ internal static class CrkProtocol
     public const byte OpProfile = 0x02;
     /// <summary>
     /// スライダーの絶対値 (Phone -> PC)。[0x03][profile][sliderId][value 0-255]
-    /// ツマミの位置がそのまま値。取りこぼしても次の値で自己修復する。
+    ///
+    /// **廃止。** 触れた位置の値へいきなり飛ぶので、音量で誤タッチすると危険だった。
+    /// 今のスマホは送らず、PC は受け取っても無視する。番号は古い版との
+    /// 互換のため欠番として残す (別の意味で使い回さないこと)。
     /// </summary>
     public const byte OpAnalog = 0x03;
 
@@ -168,7 +171,7 @@ internal static class CrkProtocol
     /// スライダーの相対値 (Phone -> PC)。[0x04][profile][sliderId][delta int8]
     /// delta はジェスチャー中の相対ノッチ差分 (10dp = 1ノッチ)。
     ///
-    /// **取りこぼすとズレがそのまま残る** (絶対値と違って自己修復しない)。
+    /// **取りこぼすとズレがそのまま残る** (自己修復しない)。
     /// 1 回の delta を大きくしすぎないこと。
     /// </summary>
     public const byte OpAnalogDelta = 0x04;
@@ -199,7 +202,8 @@ internal static class CrkProtocol
     /// <summary>
     /// スライダーの定義 (PC -> Phone)。
     ///   [0x16][profile][sliderId][mode][UTF-8 ラベル]
-    /// mode は 0=絶対 / 1=相対 (SliderMode と同じ値)。
+    /// mode は今は常に 1=相対。0=絶対 は廃止したが、古い版との互換のため
+    /// バイトは残してある (PC は 1 だけを送り、スマホは値に関わらず相対として扱う)。
     /// 0x10〜0x12 の一括送信に混ぜて送る。
     /// </summary>
     public const byte OpSliderDef = 0x16;
@@ -207,8 +211,9 @@ internal static class CrkProtocol
     /// <summary>
     /// スライダーの現在値 (PC -> Phone)。[0x15][profile][sliderId][value]
     ///
-    /// **絶対値スライダーのためにある。** 他のアプリが音量を変えたときに
-    /// ツマミが実際とずれたままになるのを防ぐ。相対値には送らない。
+    /// 音量スライダーの今の音量を知らせる。スマホは相対バーの背景に
+    /// 表示するだけで、操作の基準にはしない (相対操作なので不要)。
+    /// 他のアプリで音量が変わったときも追従する。
     /// </summary>
     public const byte OpSliderValue = 0x15;
 
@@ -221,6 +226,7 @@ internal static class CrkProtocol
     /// <summary>SliderDef のヘッダ (opcode + profile + sliderId + mode)。</summary>
     public const int SliderDefHeaderBytes = 4;
 
+    /// <summary>廃止 (欠番)。<see cref="OpAnalog"/> を参照。</summary>
     public const byte SliderModeAbsolute = 0;
     public const byte SliderModeRelative = 1;
 
@@ -229,10 +235,6 @@ internal static class CrkProtocol
         [OpButton, (byte)profile, (byte)buttonId, pressed ? (byte)1 : (byte)0];
 
     public static byte[] RequestLayout() => [OpRequestLayout, 0, 0, 0];
-
-    /// <summary>スライダーの絶対値。[0x03][profile][sliderId][value 0-255]</summary>
-    public static byte[] SliderAbsolute(int profile, int sliderId, byte value) =>
-        [OpAnalog, (byte)profile, (byte)sliderId, value];
 
     /// <summary>
     /// スライダーの相対値。[0x04][profile][sliderId][delta int8]

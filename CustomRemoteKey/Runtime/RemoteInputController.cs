@@ -1,4 +1,5 @@
 using System;
+using CustomRemoteKey.Behaviours;
 using CustomRemoteKey.Ble;
 using CustomRemoteKey.Model;
 
@@ -10,7 +11,8 @@ internal sealed class RemoteInputController
     readonly Func<Guid, DeviceConfig> findDevice;
     readonly PressedButtonTracker pressedButtons;
     static readonly TimeSpan StuckKeyTimeout = TimeSpan.FromMilliseconds(1500);
-    internal event Action<Guid, byte> AbsoluteSliderChanged;
+    /// <summary>音量スライダーで音量を動かした。スマホの表示をすぐ追従させるため。</summary>
+    internal event Action<Guid> VolumeAdjusted;
     internal event Action<DeviceConfig, int> ProfileChanged;
 
     internal RemoteInputController(Func<Guid, DeviceConfig> findDevice, TimeProvider clock = null)
@@ -63,35 +65,27 @@ internal sealed class RemoteInputController
             return;
         }
 
-        // 送られてきた種類と定義が食い違っていたら捨てる。スマホ側が古い定義の
-        // まま動かしている状態なので、そのまま動作させると別の意味になる。
-        bool wantDelta = def.Mode == SliderMode.Relative;
-        if (wantDelta != e.IsDelta)
+        // 絶対値 (0x03) は廃止した。古いスマホアプリが送ってきても動かさない。
+        // 音量に割り当てていると、触れた位置の音量へいきなり飛ぶので危険。
+        if (!e.IsDelta)
         {
-            Console.WriteLine("Slider {0}/{1}: 種類が食い違っています (定義={2} 受信={3})",
-                e.Profile, e.SliderId, wantDelta ? "相対" : "絶対", e.IsDelta ? "相対" : "絶対");
+            Console.WriteLine("Slider {0}/{1}: 絶対値の操作は廃止したため無視します ({2})",
+                e.Profile, e.SliderId, device.Name);
             return;
         }
 
         if (def.Behaviour == null)
         {
             // 動作が未設定。ログだけ出す (6c までの挙動)。
-            if (e.IsDelta)
-                Console.WriteLine("Slider {0} {1}/{2} 相対: {3:+#;-#;0} (動作なし)",
-                    device.Name, e.Profile, e.SliderId, e.DeltaValue);
-            else
-                Console.WriteLine("Slider {0} {1}/{2} 絶対: {3} (動作なし)",
-                    device.Name, e.Profile, e.SliderId, e.Value);
+            Console.WriteLine("Slider {0} {1}/{2} 相対: {3:+#;-#;0} (動作なし)",
+                device.Name, e.Profile, e.SliderId, e.DeltaValue);
             return;
         }
 
-        if (e.IsDelta) def.Behaviour.OnDelta(e.DeltaValue);
-        else def.Behaviour.OnAbsolute(e.Value);
+        def.Behaviour.OnDelta(e.DeltaValue);
 
-        // 絶対値スライダーを自分で動かしたぶんは、ポーリングが拾って
-        // 送り返さないようにする。**送り返すとスマホのツマミが
-        // 指の動きと競り合う。**
-        if (!e.IsDelta) AbsoluteSliderChanged?.Invoke(e.DeviceId, e.Value);
+        if (def.Behaviour is VolumeSliderBehaviour && e.DeltaValue != 0)
+            VolumeAdjusted?.Invoke(e.DeviceId);
     }
 
     internal bool ChangeProfile(Guid deviceId, int profile, bool notifyView = true)

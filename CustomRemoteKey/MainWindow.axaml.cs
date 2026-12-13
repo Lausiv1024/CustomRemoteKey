@@ -422,7 +422,8 @@ namespace CustomRemoteKey
         // ------------------------------------------------------------------
 
         /// <summary>
-        /// 本数ぶんのラベル欄とモード欄を組み直す。
+        /// 本数ぶんのラベル欄と動作欄を組み直す。
+        /// スライダーは相対操作だけなので、モードを選ぶ欄は無い。
         /// 定義は本数を減らしても残るので、増やし直すと前の内容が戻る。
         /// </summary>
         void BuildSliderRows()
@@ -436,11 +437,7 @@ namespace CustomRemoteKey
                 int sliderId = i;
                 var def = profile.Sliders[sliderId];
 
-                var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var label = new TextBox { Text = def.Label ?? "", Margin = new Thickness(0, 0, 6, 0) };
+                var label = new TextBox { Text = def.Label ?? "", Margin = new Thickness(0, 2, 0, 2) };
                 label.TextChanged += (s, e) =>
                 {
                     def.Label = label.Text;
@@ -453,23 +450,6 @@ namespace CustomRemoteKey
                     e.Handled = true;
                     PushSliderDef(sliderId);
                 };
-                Grid.SetColumn(label, 0);
-                row.Children.Add(label);
-
-                var mode = new ComboBox { Width = 80 };
-                mode.Items.Add("絶対");
-                mode.Items.Add("相対");
-                mode.SelectedIndex = def.Mode == SliderMode.Relative ? 1 : 0;
-                mode.SelectionChanged += (s, e) =>
-                {
-                    if (suppressGridEvents) return;
-                    def.Mode = mode.SelectedIndex == 1 ? SliderMode.Relative : SliderMode.Absolute;
-                    PushSliderDef(sliderId);
-                    saveDebounce.Stop();
-                    SaveConfig();
-                };
-                Grid.SetColumn(mode, 1);
-                row.Children.Add(mode);
 
                 // Phase 6e: 動作の割り当て。今はパラメータを持つ動作が無いので
                 // 種類を選ぶだけでよく、ボタンのような設定 View は要らない。
@@ -485,14 +465,10 @@ namespace CustomRemoteKey
                     var entry = BehaviourRegistry.SliderFromIndex(behaviour.SelectedIndex);
                     def.Behaviour = entry?.Create();
 
-                    // 向いていない種類に割り当てても止めはしない (スクロールを
-                    // 絶対値に、など)。ただし黙って効かないと分からないので言う。
-                    if (entry != null && entry.PreferredMode != def.Mode)
-                        Console.WriteLine(
-                            "スライダー {0} は{1}向けの動作です (今は{2}なので効きません)",
-                            entry.DisplayName,
-                            entry.PreferredMode == SliderMode.Relative ? "相対" : "絶対",
-                            def.Mode == SliderMode.Relative ? "相対" : "絶対");
+                    // その面のレイアウトを送り直す。スマホは 0x10 で現在値の表示を
+                    // 捨て、音量スライダーなら後ろに付く 0x15 で今の音量を出し直す。
+                    // 送らないと、音量からスクロールに変えたとき古い音量が残って見える。
+                    _ = synchronization.SendLayoutAsync(currentDevice.Id, currentProfileMode);
 
                     saveDebounce.Stop();
                     SaveConfig();
@@ -501,7 +477,7 @@ namespace CustomRemoteKey
                 };
 
                 SliderRows.Children.Add(new TextBlock { Text = string.Format("スライダー {0}", sliderId + 1) });
-                SliderRows.Children.Add(row);
+                SliderRows.Children.Add(label);
                 SliderRows.Children.Add(behaviour);
             }
         }

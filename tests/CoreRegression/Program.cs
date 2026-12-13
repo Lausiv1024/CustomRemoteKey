@@ -21,8 +21,7 @@ Test("slider gesture math: arbitrary start point and 10dp quantization", () => {
 Test("slider gesture math: current-sent delta", () => {
  Check(3 - 3 == 0 && 1 - 3 == -2,"delta examples");
 });
-Test("slider gesture math: absolute clamp and sbyte split", () => {
- Check(SliderGestureMath.AbsoluteValue(-1,100)==0 && SliderGestureMath.AbsoluteValue(100,100)==255,"clamp");
+Test("slider gesture math: sbyte split", () => {
  Check(SliderGestureMath.SplitDelta(260).SequenceEqual(new sbyte[]{127,127,6}),"positive split");
  Check(SliderGestureMath.SplitDelta(-260).SequenceEqual(new sbyte[]{-127,-127,-6}),"negative split");
 });

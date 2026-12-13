@@ -35,7 +35,7 @@ internal sealed class RemoteDeviceSession
         // 購読イベントは認証より前にも届くため使わない。認証後の明示的な要求にだけ応答する。
         ble.LayoutRequested += OnLayoutRequested;
         ble.SessionEstablished += OnSessionEstablished;
-        input.AbsoluteSliderChanged += synchronization.ObserveAbsoluteSlider;
+        input.VolumeAdjusted += OnVolumeAdjusted;
         input.ProfileChanged += OnActiveProfileChanged;
         watchdog.Tick += OnWatchdog;
         volumePoll.Tick += OnVolumePoll;
@@ -63,7 +63,7 @@ internal sealed class RemoteDeviceSession
         ble.ProfileChangeRequested -= OnProfile;
         ble.LayoutRequested -= OnLayoutRequested;
         ble.SessionEstablished -= OnSessionEstablished;
-        input.AbsoluteSliderChanged -= synchronization.ObserveAbsoluteSlider;
+        input.VolumeAdjusted -= OnVolumeAdjusted;
         input.ProfileChanged -= OnActiveProfileChanged;
         ble.Stop();
     }
@@ -83,6 +83,10 @@ internal sealed class RemoteDeviceSession
     void OnActiveProfileChanged(DeviceConfig device, int profile) => synchronization.InvalidateVolume(device.Id);
     // COMの音量取得をUIスレッドに限定するためDispatcherTimerを使う。
     void OnVolumePoll(object sender, EventArgs e) => synchronization.PollVolume();
+
+    // スマホで音量を動かしている間は 500ms のポーリングを待たずに現在値を返す。
+    // 相対バーの背景の表示が指の動きに遅れないようにするため。
+    void OnVolumeAdjusted(Guid deviceId) => synchronization.PollVolume();
 
     static byte[] BuildInfoPayload()
     {
